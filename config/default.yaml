@@ -1,0 +1,83 @@
+# Crypto Agent — default configuration
+# Override any value via CRYPTO_AGENT_ env vars or local .env file
+
+symbol: "BTCUSDT"
+intervals:
+  - "1m"
+  - "3m"
+  - "5m"
+  - "10m"
+  - "15m"
+  - "30m"
+  - "1h"
+  - "4h"
+  - "1d"
+base_interval: "1m"
+max_candles_per_interval: 1000
+prediction_horizon: 12
+prediction_threshold: 0.003
+fallback_to_rules: true
+trading_mode: "spot"
+leverage: 1
+margin_mode: "isolated"
+
+indicators:
+  rsi_period: 14
+  macd_fast: 12
+  macd_slow: 26
+  macd_signal: 9
+  bollinger_period: 20
+  bollinger_std: 2.0
+  ema_short: 20
+  ema_long: 50
+  atr_period: 14
+
+model:
+  lstm_seq_length: 60
+  lstm_units: [64,32]
+  lstm_dropout: 0.3
+  lstm_learning_rate: 0.001
+  lstm_epochs: 100
+  lstm_batch_size: 64
+  lstm_patience: 15
+  xgb_n_estimators: 500
+  xgb_max_depth: 8
+  xgb_learning_rate: 0.05
+  xgb_subsample: 0.8
+  xgb_colsample_bytree: 0.7
+  ensemble_lstm_weight: 0.4
+  ensemble_xgb_weight: 0.6
+  dynamic_weighting: true
+  dynamic_weighting_window: 100
+  n_features: 60
+  pca_components: 60
+
+risk:
+  kelly_fraction: 0.25
+  max_position_size_pct: 0.1
+  var_confidence: 0.95
+  var_periods: 100
+  stop_loss_atr_multiple: 1.5
+  trailing_stop_activation_pct: 0.02
+
+news:
+  mode: "keyword"  # keyword | finbert | llm
+  max_headlines: 12
+  llm_api_url: "https://api.deepseek.com/v1/chat/completions"
+  llm_api_key: ""
+  llm_model: "deepseek-chat"
+  feeds:
+    - "https://cointelegraph.com/rss"
+    - "https://www.coindesk.com/arc/outboundfeeds/rss/"
+    - "https://decrypt.co/feed"
+    - "https://bitcoinmagazine.com/feed"
+    - "https://cryptoslate.com/feed/"
+    - "https://blockworks.co/feed/"
+    - "https://u.today/rss"
+
+backtest:
+  start_date: "2024-01-01"
+  end_date: "2025-01-01"
+  initial_capital: 10000.0
+  commission_pct: 0.001
+  slippage_pct: 0.0005

@@ -11,6 +11,10 @@ DEFAULT_FEEDS = [
     "https://cointelegraph.com/rss",
     "https://www.coindesk.com/arc/outboundfeeds/rss/",
     "https://decrypt.co/feed",
+    "https://bitcoinmagazine.com/feed",
+    "https://cryptoslate.com/feed/",
+    "https://blockworks.co/feed/",
+    "https://u.today/rss",
 ]
 
 POSITIVE_WORDS = {

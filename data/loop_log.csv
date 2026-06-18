@@ -1,0 +1,33 @@
+timestamp,price,action,confidence,regime,news_sentiment,explanation
+2026-06-17T21:27:41+00:00,64266.0,HOLD,0.9008,ranging,negative,"Technical Analysis for $64,266.00:
+- RSI at 40.4 (neutral)
+- MACD: bearish cross (histogram=-3.7362)
+- Price near Bollinger below_lower band
+- ML model predicts HOLD with 90.1% confidence
+- News senti"
+2026-06-17T21:28:26+00:00,64268.0,HOLD,0.9144,ranging,negative,"Technical Analysis for $64,268.00:
+- RSI at 40.6 (neutral)
+- MACD: bearish cross (histogram=-5.7643)
+- ML model predicts HOLD with 91.4% confidence
+- News sentiment: negative"
+2026-06-17T21:29:22+00:00,64274.0,HOLD,0.8832,ranging,negative,"Technical Analysis for $64,274.00:
+- RSI at 41.7 (neutral)
+- MACD: bearish cross (histogram=-6.5396)
+- ML model predicts HOLD with 88.3% confidence
+- News sentiment: negative"
+2026-06-17T21:30:30+00:00,64267.0,HOLD,0.8535,ranging,negative,"Technical Analysis for $64,267.00:
+- RSI at 40.6 (neutral)
+- MACD: bearish cross (histogram=-7.3598)
+- ML model predicts HOLD with 85.4% confidence
+- News sentiment: negative"
+2026-06-17T21:31:40+00:00,64291.37,HOLD,0.9245,ranging,negative,"Technical Analysis for $64,291.37:
+- RSI at 45.3 (neutral)
+- MACD: bearish cross (histogram=-5.0860)
+- ML model predicts HOLD with 92.5% confidence
+- News sentiment: negative"
+2026-06-17T22:25:01+00:00,64287.91,HOLD,0.9162,ranging,negative,"Technical Analysis for $64,287.91:
+- RSI at 61.6 (neutral)
+- MACD: bullish cross (histogram=16.9192)
+- Price near Bollinger above_upper band
+- ML model predicts HOLD with 91.6% confidence
+- News senti"

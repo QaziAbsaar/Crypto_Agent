@@ -5,3 +5,8 @@ __pycache__/
 venv/
 .env
 *.log
+data/predictions_log.csv
+config/models/
+config/models/**/*
+*.keras
+*.joblib

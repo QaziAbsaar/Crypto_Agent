@@ -1,10 +1,21 @@
+"""Tests for legacy rule-based signal engine."""
+
+from __future__ import annotations
+
 from datetime import datetime, timezone
 import unittest
 
-from crypto_agent.indicators import IndicatorSnapshot
+from crypto_agent.indicators import ALL_INDICATOR_NAMES, IndicatorSnapshot
 from crypto_agent.market_data import Candle
 from crypto_agent.news import NewsDigest
 from crypto_agent.signals import build_recommendation, find_support_resistance
+
+
+def _full_snapshot(**overrides: float) -> IndicatorSnapshot:
+    """Create an IndicatorSnapshot with default values for all fields."""
+    defaults = {name: 0.0 for name in ALL_INDICATOR_NAMES}
+    defaults.update(overrides)
+    return IndicatorSnapshot(**defaults)  # type: ignore[arg-type]
 
 
 def candle(close: float) -> Candle:
@@ -28,7 +39,7 @@ class SignalTests(unittest.TestCase):
 
     def test_buy_recommendation_for_aligned_bullish_inputs(self) -> None:
         candles = [candle(100 + index) for index in range(150)]
-        indicators = IndicatorSnapshot(
+        indicators = _full_snapshot(
             rsi=55,
             macd=2,
             macd_signal=1,
