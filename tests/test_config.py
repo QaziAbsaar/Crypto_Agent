@@ -33,8 +33,8 @@ class TestConfig:
 
     def test_nested_news_config(self) -> None:
         cfg = Config()
-        assert cfg.news.mode == "finbert"
-        assert len(cfg.news.feeds) == 3
+        assert cfg.news.mode == "keyword"
+        assert len(cfg.news.feeds) == 7
 
 
 class TestIndicatorConfig:
@@ -42,6 +42,7 @@ class TestIndicatorConfig:
         cfg = IndicatorConfig()
         assert cfg.rsi_period == 14
         assert cfg.bollinger_std == 2.0
+        assert cfg.fdiff_order == 0.5
 
 
 class TestModelConfig:
@@ -62,5 +63,5 @@ class TestRiskConfig:
 class TestNewsConfig:
     def test_defaults(self) -> None:
         cfg = NewsConfig()
-        assert cfg.mode == "finbert"
+        assert cfg.mode == "keyword"
         assert cfg.max_headlines == 12
