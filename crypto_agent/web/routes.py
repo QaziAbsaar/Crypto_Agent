@@ -10,6 +10,7 @@ import numpy as np
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from crypto_agent.agent import Agent
+from crypto_agent.advisor import MarketAdvisor
 from crypto_agent.config import Config
 from crypto_agent.explain import generate_explanation
 from crypto_agent.indicators import calculate_indicators
@@ -202,6 +203,36 @@ async def run_ai_analysis(request: Request, body: dict | None = None) -> dict:
         "symbol": symbol,
     })
     return {"task_id": task_id, "status": "running"}
+
+
+# ---------------------------------------------------------------------------
+# Ask — Natural Language Q&A
+# ---------------------------------------------------------------------------
+
+
+@router.post("/ask")
+async def ask_question(request: Request, body: dict | None = None) -> dict:
+    """Answer a natural language question about the market.
+
+    Body:
+      {"question": "Why is RSI overbought?", "symbol": "BTCUSDT"}
+
+    Returns structured answer with context summary.
+    """
+    if not body or "question" not in body:
+        raise HTTPException(400, "Missing 'question' in request body")
+
+    question = body["question"]
+    symbol = body.get("symbol") or request.app.state.config.symbol
+    cfg = request.app.state.config
+
+    try:
+        advisor = MarketAdvisor(cfg)
+        result = await advisor.ask(question, symbol=symbol)
+        return result
+    except Exception as exc:
+        log.exception("Ask endpoint error")
+        raise HTTPException(500, f"Failed to answer question: {exc}")
 
 
 # ---------------------------------------------------------------------------
