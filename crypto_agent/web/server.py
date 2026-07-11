@@ -13,10 +13,9 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
 
 from crypto_agent.config import load_config
 from crypto_agent.web.routes import router
@@ -54,15 +53,33 @@ def create_app(config_path: str | None = None) -> FastAPI:
     app.state.task_manager = TaskManager()
     app.state.ws_manager = ws_manager
 
-    # API routes
+    # API routes (must come before static catch-all)
     app.include_router(router, prefix="/api")
 
-    # Serve frontend static files
+    # Serve frontend: API routes at /api/*, everything else → index.html
+    # IMPORTANT: StaticFiles mount at "/" would intercept POST/PUT to
+    # /api/ask and similar endpoints, returning 405 Method Not Allowed.
+    # Instead we use a catch-all GET route that skips /api/ paths.
     templates_dir = Path(__file__).parent / "templates"
     templates_dir.mkdir(parents=True, exist_ok=True)
 
-    # Mount static files at root
-    app.mount("/", StaticFiles(directory=str(templates_dir), html=True), name="static")
+    async def _serve_index():
+        index = templates_dir / "index.html"
+        if not index.exists():
+            return HTMLResponse(content="<h1>Frontend not found</h1>", status_code=500)
+        content = index.read_bytes()
+        return HTMLResponse(content=content, media_type="text/html")
+
+    @app.get("/{full_path:path}")
+    async def serve_frontend(full_path: str):
+        """Catch-all: serve index.html for all non-API paths."""
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404)
+        return await _serve_index()
+
+    @app.get("/")
+    async def serve_root():
+        return await _serve_index()
 
     # Lifespan: cleanup stale tasks periodically
     @app.on_event("startup")
