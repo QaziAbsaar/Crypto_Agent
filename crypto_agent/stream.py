@@ -77,10 +77,12 @@ class CandleBuffer:
 
     maxlen: int = 500
     _buffers: dict[str, deque[Candle]] = field(default_factory=dict)
+    _partials: dict[str, list[Candle]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for interval in INTERVAL_MINUTES:
             self._buffers[interval] = deque(maxlen=self.maxlen)
+            self._partials[interval] = []
 
     @property
     def latest_1m(self) -> Candle | None:
@@ -93,37 +95,47 @@ class CandleBuffer:
         return list(self._buffers.get(interval, []))
 
     def on_1m_candle(self, candle: Candle) -> dict[str, Candle]:
-        """Push a 1m candle. Returns newly-completed higher-TF candles.
+        """Push a 1m candle. Returns newly-completed candles per interval.
 
-        Returns dict like ``{"5m": aggregated_candle, ...}`` for each
-        interval that just completed.
+        Aggregation is aligned to wall-clock window boundaries (a 5m
+        candle completes when the 1m candle filling the last minute of a
+        5-minute window arrives), so it keeps working regardless of how
+        long the buffer has been running or whether the stream started
+        mid-window.
+
+        Returns dict like ``{"1m": candle, "5m": aggregated_candle, ...}``
+        for each interval that just completed.
         """
-        buf = self._buffers["1m"]
-        buf.append(candle)
+        self._buffers["1m"].append(candle)
+        completed: dict[str, Candle] = {"1m": candle}
 
-        completed: dict[str, Candle] = {}
+        # Epoch-minute of this candle's opening minute
+        em = int(candle.open_time.timestamp() // 60)
 
         for interval, minutes in INTERVAL_MINUTES.items():
             if interval == "1m":
                 continue
-            interval_buf = self._buffers[interval]
 
-            # Check if we have enough 1m candles to form a new higher-TF candle
-            needed = minutes
-            if len(buf) < needed:
-                continue
+            partial = self._partials[interval]
+            window_id = em // minutes
 
-            # Only aggregate if this 1m candle completes the window
-            # A window completes when len(buf) % minutes == 0
-            n_1m = len(buf)
-            if n_1m % needed != 0:
-                continue
+            # If this candle belongs to a different window than the
+            # accumulated partial (gap in stream / first candle), reset.
+            if partial:
+                prev_em = int(partial[-1].open_time.timestamp() // 60)
+                if prev_em // minutes != window_id or em != prev_em + 1:
+                    partial.clear()
 
-            # Aggregate the last `needed` 1m candles
-            window = list(buf)[-needed:]
-            aggregated = self._aggregate(window)
-            interval_buf.append(aggregated)
-            completed[interval] = aggregated
+            partial.append(candle)
+
+            # Window completes on its last minute slot
+            if em % minutes == minutes - 1:
+                if len(partial) == minutes:
+                    aggregated = self._aggregate(partial)
+                    self._buffers[interval].append(aggregated)
+                    completed[interval] = aggregated
+                # Incomplete window (stream started mid-window): discard
+                partial.clear()
 
         return completed
 
