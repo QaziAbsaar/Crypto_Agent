@@ -257,7 +257,7 @@ class Agent:
 
         # Pre-fetch historical data for all intervals
         log.info("Pre-fetching historical data…")
-        intervals_data = fetch_all_intervals(sym, self.intervals, 500, use_futures=use_futures)
+        intervals_data = await fetch_all_intervals(sym, self.intervals, 500, use_futures=use_futures)
         for interval, candles in intervals_data.items():
             for candle in candles:
                 if interval == "1m":

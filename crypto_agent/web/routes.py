@@ -378,30 +378,48 @@ async def run_backtest(request: Request, body: dict | None = None) -> dict:
     ws_mgr = request.app.state.ws_manager
 
     async def _backtest():
+        from dataclasses import asdict
+
         from crypto_agent.backtest import Backtester
+        from crypto_agent.config import BacktestConfig
         from crypto_agent.market_data import fetch_binance_klines
 
         task_mgr.set_progress(task_id, "fetching historical data…")
         candles = fetch_binance_klines(symbol, interval="1h", limit=1000)
         closes = np.array([c.close for c in candles])
 
-        task_mgr.set_progress(task_id, "running backtest simulation…")
-        bt = Backtester(
-            symbol=symbol,
-            initial_capital=capital,
-            commission_pct=0.001,
-            slippage_pct=0.0005,
-        )
-        result = bt.run(closes)
+        # Moving-average crossover baseline signal (same as CLI backtest command)
+        sma50 = np.convolve(closes, np.ones(50) / 50, mode="same")
+        sma200 = np.convolve(closes, np.ones(200) / 200, mode="same")
+        signals = np.zeros((len(closes), 3))
+        for i in range(200, len(closes)):
+            if sma50[i] > sma200[i] and closes[i] > sma50[i]:
+                signals[i, 0] = 0.55  # BUY
+                signals[i, 1] = 0.15
+                signals[i, 2] = 0.30
+            elif sma50[i] < sma200[i] and closes[i] < sma50[i]:
+                signals[i, 0] = 0.15
+                signals[i, 1] = 0.55  # SELL
+                signals[i, 2] = 0.30
+            else:
+                signals[i, 2] = 0.60  # HOLD
+                signals[i, 0] = 0.20
+                signals[i, 1] = 0.20
 
+        task_mgr.set_progress(task_id, "running backtest simulation…")
+        bt_config = BacktestConfig(start_date=start, end_date=end, initial_capital=capital)
+        bt = Backtester(bt_config)
+        result = bt.run_from_signals(closes, signals)
+
+        summary = result.summary()
         return {
-            "total_return_pct": float(result.get("total_return_pct", 0)),
-            "sharpe_ratio": float(result.get("sharpe_ratio", 0)),
-            "max_drawdown_pct": float(result.get("max_drawdown_pct", 0)),
-            "win_rate": float(result.get("win_rate", 0)),
-            "total_trades": int(result.get("total_trades", 0)),
-            "profit_factor": float(result.get("profit_factor", 0)),
-            "trades": result.get("trades", [])[-10:],
+            "total_return_pct": summary["total_return_pct"],
+            "sharpe_ratio": summary["sharpe_ratio"],
+            "max_drawdown_pct": summary["max_drawdown_pct"],
+            "win_rate": summary["win_rate"],
+            "total_trades": summary["num_trades"],
+            "profit_factor": summary["profit_factor"],
+            "trades": [asdict(t) for t in result.trade_history[-10:]],
         }
 
     task_id = f"bt_{id(_backtest)}"
