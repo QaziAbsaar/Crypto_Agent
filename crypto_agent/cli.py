@@ -90,6 +90,17 @@ def main() -> int:
         help="Loop interval in minutes (overrides config default 60)",
     )
 
+    # --- train-meta ---
+    meta_parser = sub.add_parser("train-meta", help="Train corrective AI meta-label model from prediction history")
+    _add_symbol_arg(meta_parser)
+    meta_parser.add_argument("--force", action="store_true", help="Retrain even if model exists")
+
+    # --- ask ---
+    ask_parser = sub.add_parser("ask", help="Ask a natural language question about the market")
+    _add_symbol_arg(ask_parser)
+    ask_parser.add_argument("question", type=str, nargs="+", help="Your question (e.g., 'Why is RSI overbought?')")
+    ask_parser.add_argument("--save", action="store_true", help="Save Q&A to data/advisor_log.csv")
+
     args = parser.parse_args()
     setup_logging("DEBUG" if args.verbose else "INFO")
 
@@ -106,6 +117,10 @@ def main() -> int:
         return _cmd_status(args)
     elif args.command == "loop":
         return _cmd_loop(args)
+    elif args.command == "train-meta":
+        return _cmd_train_meta(args)
+    elif args.command == "ask":
+        return _cmd_ask(args)
     else:
         parser.print_help()
         return 1
@@ -392,6 +407,117 @@ async def _async_loop(args: argparse.Namespace) -> int:
     except Exception as exc:
         print(f"Error: {exc}", file=sys.stderr)
         log.exception("Loop failed")
+        return 1
+
+
+# ---------------------------------------------------------------------------
+# Ask — Natural Language Q&A
+# ---------------------------------------------------------------------------
+
+
+def _cmd_ask(args: argparse.Namespace) -> int:
+    """Answer a natural language question about the market."""
+    question = " ".join(args.question)
+    return asyncio.run(_async_ask(question, args))
+
+
+async def _async_ask(question: str, args: argparse.Namespace) -> int:
+    try:
+        from crypto_agent.advisor import MarketAdvisor
+        from crypto_agent.config import load_config
+
+        config = load_config()
+        config.symbol = args.symbol
+
+        advisor = MarketAdvisor(config)
+        result = await advisor.ask(question)
+
+        print(f"\n{'='*60}")
+        print(f"  Q: {result['question']}")
+        print(f"  Category: {result['category']}")
+        print(f"  Data used: {result['context_summary']}")
+        print(f"{'='*60}\n")
+        print(result["answer"])
+        print(f"\n{'='*60}")
+        if result.get("format") == "llm":
+            print("  (Powered by AI — verify with your own analysis)")
+        else:
+            print("  (Data-driven answer — no AI used)")
+        print(f"{'='*60}\n")
+
+        # Optionally save
+        if args.save:
+            import csv
+            from pathlib import Path
+            log_path = Path("data/advisor_log.csv")
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(log_path, "a", newline="") as f:
+                writer = csv.writer(f)
+                if log_path.stat().st_size == 0:
+                    writer.writerow(["timestamp", "question", "answer", "category", "format"])
+                writer.writerow([
+                    result["timestamp"], result["question"],
+                    result["answer"], result["category"], result["format"],
+                ])
+            print(f"(Saved to {log_path})")
+
+        return 0
+
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        log.exception("Ask command failed")
+        return 1
+
+
+# ---------------------------------------------------------------------------
+# Train Meta-Label (Corrective AI)
+# ---------------------------------------------------------------------------
+
+
+def _cmd_train_meta(args: argparse.Namespace) -> int:
+    """Train corrective AI meta-label model from prediction history."""
+    try:
+        from crypto_agent.accuracy import AccuracyTracker
+        from crypto_agent.meta_label import MetaLabelModel
+        from crypto_agent.config import load_config
+
+        config = load_config()
+        config.symbol = args.symbol
+
+        tracker = AccuracyTracker()
+        records = tracker._records  # access internal for training
+
+        if not records:
+            print("No prediction records found. Run snapshots first.")
+            return 1
+
+        print(f"Loaded {len(records)} prediction records")
+        print(f"  Completed: {sum(1 for r in records if r.actual_action is not None)}")
+        print(f"  BUY/SELL:  {sum(1 for r in records if r.predicted_action in ('BUY', 'SELL') and r.actual_action is not None)}")
+
+        meta = MetaLabelModel(
+            enabled=True,
+            threshold=config.model.meta_label_threshold,
+            model_path=config.model.meta_label_path,
+            n_estimators=config.model.meta_label_n_estimators,
+            max_depth=config.model.meta_label_max_depth,
+            learning_rate=config.model.meta_label_learning_rate,
+        )
+
+        success = meta.train_from_records(records, min_records=50)
+        if not success:
+            print("Insufficient training data. Need at least 50 completed BUY/SELL predictions.")
+            return 1
+
+        meta.save()
+        print(f"Meta-label model saved to {config.model.meta_label_path}")
+        print("Enable it with: CRYPTO_AGENT_MODEL__META_LABEL_ENABLED=true")
+
+        return 0
+
+    except Exception as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        log.exception("Meta-label training failed")
         return 1
 
 
