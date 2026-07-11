@@ -319,6 +319,9 @@ User wanted to build an AI agent that:
 | Futures API | `fapi.binance.com` | Standard Binance futures endpoint, no auth needed for public klines |
 | LLM default | DeepSeek v4 Pro (`deepseek-chat`) | User preference, cost-effective, good quality |
 | Web UI redesign | UI/UX Pro Max (Accessible & Ethical style) | Gold/purple dark theme, WCAG AAA, Inter typography |
+| Fractional differencing | Fixed-window (60 weights) | Practical for 500-1000 candle windows; no infinite weight expansion |
+| Corrective AI | XGBoost binary classifier gating trades | Simple, effective, reuses existing XGBoost pipeline |
+| Market Advisor | LLM + structured fallback with keyword classification | Works with or without API key; grounded answers |
 
 ---
 
@@ -349,36 +352,38 @@ Web Interface (FastAPI, port 8000)
 
 ---
 
-## File Structure (27 Python modules + templates)
+## File Structure (30 Python modules + templates)
 
 ```
 crypto_agent/
   __init__.py          # v0.2.0, exports Config, Candle, IndicatorSnapshot, etc
-  agent.py             # Agent class (snapshot + live modes), legacy analyze()
-  cli.py               # 6 subcommands with argparse (snapshot|live|backtest|train|status|loop)
+  agent.py             # Agent class (snapshot + live + meta-label gate)
+  advisor.py           # MarketAdvisor: natural language Q&A  NEW
+  cli.py               # 8 subcommands (snapshot|live|backtest|train|status|loop|ask|train-meta)
   config.py            # pydantic-settings config (YAML + env vars) — DeepSeek defaults
   market_data.py       # Binance REST + async fetch + futures API + ticker price
   stream.py            # BinanceStream (WS auto-reconnect) + CandleBuffer + futures WS
   indicators.py        # 18 vectorized numpy indicators + IndicatorSnapshot dataclass
-  features.py          # Multi-timeframe feature fusion (resample → normalize → PCA)
+  features.py          # Multi-timeframe feature fusion (resample → normalize → PCA + fractional diff)
   news.py              # Legacy RSS + keyword sentiment + 7 RSS feeds
   news_sentiment.py    # Two-tier: KeywordSentiment/FinBERT/LLM analyzers + 7 RSS feeds
   signals.py           # Legacy rule-based scoring engine (fallback)
   risk.py              # RegimeDetector, KellyPositionSizer, ValueAtRisk, DynamicStopLoss, futures leverage
-  backtest.py          # Backtester with trade simulation + metrics
-  accuracy.py          # AccuracyTracker (rolling log, confusion matrix, dynamic weights) — actual_action fixed
+  backtest.py          # Backtester with trade simulation + slippage model + metrics
+  accuracy.py          # AccuracyTracker (rolling log, confusion matrix, dynamic weights)
   explain.py           # LLM/structured explanation — returns {advice, summary, conviction, reasoning}
+  meta_label.py        # Corrective AI: MetaLabelModel (PoP binary classifier)  NEW
   loop.py              # AutoLoopAgent (autonomous prediction loop)
   utils.py             # setup_logging, utc_now, retry decorator
   exceptions.py        # Typed exceptions (BinanceAPIError, ModelNotTrainedError, etc)
   web/
     __init__.py
-    server.py          # FastAPI app factory
-    routes.py          # 15 REST endpoints + 2 WebSockets
+    server.py          # FastAPI app factory (catch-all GET route, no root StaticFiles mount)
+    routes.py          # 16 REST endpoints + 2 WebSockets (inc. /api/ask)
     task_manager.py    # Background task lifecycle
     websocket.py       # WS connection manager
     templates/
-      index.html       # Gold/purple dark SPA (Chart.js, Inter font, SVG icons, accessible)
+      index.html       # Gold/purple dark SPA (Chart.js, Inter font, SVG icons, accessible, chat widget)
   models/
     __init__.py
     lstm_model.py      # LSTM with TF/Keras, save/load
@@ -419,21 +424,18 @@ python -m pytest tests/ -v
 ```
 
 ### What works now:
-- `python -m crypto_agent.cli snapshot --symbol BTCUSDT` — rule-based analysis (no training needed)
-- `python -m crypto_agent.cli snapshot --symbol BTCUSDT --json` — JSON output
-- `python -m crypto_agent.cli snapshot --symbol BTCUSDT --explain` — with explanation
-- `python -m crypto_agent.cli train --symbol BTCUSDT --splits 4` — trains LSTM + XGBoost
-- `python -m crypto_agent.cli live --symbol BTCUSDT` — WebSocket streaming
-- `python -m crypto_agent.cli loop --symbol BTCUSDT` — autonomous prediction loop
-- `python -m crypto_agent.cli backtest --symbol BTCUSDT --start 2024-01-01` — MA crossover backtest
-- `python -m crypto_agent.cli status` — accuracy stats & confusion matrix
-- `python -m crypto_agent.web.server` — web dashboard at http://localhost:8000
-- `CRYPTO_AGENT_TRADING_MODE=futures CRYPTO_AGENT_LEVERAGE=5` — futures mode
-- Altcoins: `--symbol ETHUSDT`, `--symbol SOLUSDT` — any Binance spot pair works
-- **New**: `/api/analyze` — full AI analysis with LLM advice (LONG/SHORT/STAY_OUT)
-- **New**: 500ms real-time price via `/ws/price` WebSocket
-- **New**: Web UI mode dropdown (Spot/Futures) + LLM config fields
-- **New**: Accuracy now displays real data (actual_action computed from candle data)
+- `snapshot` — rule-based or ML analysis with explanation
+- `live` — WebSocket streaming
+- `train` — LSTM + XGBoost walk-forward training
+- `loop` — autonomous prediction loop
+- `backtest` — MA crossover with walk-the-book slippage model
+- `status` — accuracy stats & confusion matrix
+- `ask "question"` — natural language Q&A (LLM or structured fallback)
+- `train-meta` — train corrective AI meta-label model
+- Web dashboard at http://localhost:8000 (+ chat Q&A widget, 500ms price WS)
+- Futures mode via `CRYPTO_AGENT_TRADING_MODE=futures`
+- Meta-label gate via `CRYPTO_AGENT_MODEL__META_LABEL_ENABLED=true`
+- Fractional differencing, slippage model, market advisor — all automatic
 
 ### CLI syntax
 ```bash
@@ -441,6 +443,8 @@ python -m crypto_agent.cli [--symbol SYMBOL] [--json] [--verbose] <subcommand> [
 python -m crypto_agent.cli snapshot --symbol BTCUSDT   # works
 python -m crypto_agent.cli --symbol BTCUSDT snapshot   # also works
 python -m crypto_agent.cli snapshot --symbol BTCUSDT --explain   # with explanation
+python -m crypto_agent.cli ask "What does RSI indicate?"   # Q&A
+python -m crypto_agent.cli train-meta   # train corrective AI
 ```
 
 ### Models:
@@ -491,6 +495,9 @@ python -m crypto_agent.cli snapshot --symbol BTCUSDT --explain   # with explanat
 | 9 Futures | config.py, market_data.py, stream.py, risk.py, agent.py, cli.py | ✅ Complete |
 | 10 Web UI | web/ (server.py, routes.py, task_manager.py, websocket.py, templates/index.html) | ✅ Complete |
 | 11 UI Redesign | index.html (major rewrite), routes.py, explain.py, market_data.py, agent.py, accuracy.py | ✅ Complete |
+| 12 Fractional Diff + Slippage | features.py, backtest.py, config.py | ✅ Complete |
+| 13 Corrective AI | meta_label.py (new), agent.py, cli.py, config.py | ✅ Complete |
+| 14 Market Advisor | advisor.py (new), cli.py, routes.py, index.html, server.py | ✅ Complete |
 
 ---
 
@@ -523,6 +530,152 @@ python -m crypto_agent.cli snapshot --symbol BTCUSDT --explain   # with explanat
 13. **Accuracy was 0%**: `update_outcome()` was never called. All records had `actual_action=None`. Fixed by computing actual action from candle data at snapshot time.
 
 14. **Price WS auth**: `/ws/price` has no auth. Local use only.
+
+15. **Fractional differencing window**: Fixed at 60 weights. For <100 candles, loses ~60% data. Reduce window param or increase fetch limit.
+
+16. **Meta-label cold start**: Returns PoP=1.0 (no gate) until `train-meta` run. Needs ≥50 completed BUY/SELL predictions.
+
+17. **Slippage volume proxy**: Falls back to 1.0 if volumes not provided to `run_from_signals()`.
+
+18. **Chat 405 bug (fixed)**: StaticFiles mount at `/` intercepted POST to `/api/ask`. Fixed by replacing root mount with catch-all GET route.
+
+19. **LLM requires API key**: Without `LLM_API_KEY`, Market Advisor uses structured fallback (no AI). Still shows RSI, MACD, win rate, etc.
+
+20. **No multi-turn chat context**: Each question is independent. No conversation memory.
+
+---
+
+## Session 5 (2026-06-18) — Fractional Differencing, Walk-the-Book Slippage, Corrective AI (Meta-Labeling)
+
+### Features Added
+
+| Feature | Files | Description |
+|---------|-------|-------------|
+| Fractional Differencing | `features.py`, `config.py` | Fixed-window fractional differencing (Lopez de Prado 2018, Alg 5.1) adds `fdiff` column to every interval's feature matrix. Default `d=0.5`, window=60. Makes price series stationary while preserving 2-4x more autocorrelation than `diff(1)`. Configurable via `IndicatorConfig.fdiff_order` |
+| Walk-the-Book Slippage | `backtest.py`, `config.py` | `SlippageModel` class with bid-ask spread (half-spread crossing) + square-root market impact. Applied to entry and exit fills in `run_from_signals()`. Proxy spread from `BacktestConfig.proxy_spread_pct`, impact ∝ sqrt(participation_rate). Makes backtest results realistic |
+| Corrective AI (Meta-Labeling) | `meta_label.py` (new), `agent.py`, `cli.py`, `config.py` | Secondary XGBoost binary classifier predicting Probability of Profit (PoP). Features: confidence, action one-hot, regime code, recent model accuracy, regime flags. Trains from AccuracyTracker records (`train-meta` subcommand). Gates predictions in `analyze_snapshot()`: if PoP < threshold (default 0.55), BUY/SELL downgraded to HOLD |
+
+### Files Changed / Created
+
+| File | Change |
+|------|--------|
+| `meta_label.py` | **NEW** — `MetaLabelModel` class, full train/predict/persist lifecycle |
+| `features.py` | Added `fractional_diff()`, integrated as `fdiff` in `compute_interval_features()` |
+| `config.py` | Added `fdiff_order` (IndicatorConfig), `enable_slippage_model`/`proxy_spread_pct` (BacktestConfig), 6 meta-label fields (ModelConfig) |
+| `backtest.py` | Added `SlippageModel`, integrated into `run_from_signals()` entry/exit/closeout. Added optional `volumes` param |
+| `agent.py` | Added `meta_label` property, meta-label gate in `analyze_snapshot()` |
+| `cli.py` | Added `train-meta` subcommand |
+| `tests/test_config.py` | Updated defaults (news mode → `keyword`, feeds → 7), added `fdiff_order` assertion |
+
+### Config Defaults
+
+| Setting | Default | Why |
+|---------|---------|-----|
+| `indicators.fdiff_order` | 0.5 | Fractional differencing order |
+| `backtest.enable_slippage_model` | True | Walk-the-book impact on fills |
+| `backtest.proxy_spread_pct` | 0.0005 | Estimated 0.05% bid-ask spread |
+| `model.meta_label_enabled` | False | Opt-in gate (off until trained) |
+| `model.meta_label_threshold` | 0.55 | Min PoP to let trade through |
+| `model.meta_label_path` | config/models/metaclassifier.joblib | Persistence path |
+| `model.meta_label_n_estimators` | 200 | XGBoost trees |
+| `model.meta_label_max_depth` | 4 | Tree depth |
+| `model.meta_label_learning_rate` | 0.05 | XGBoost LR |
+
+### Usage
+
+```bash
+# Train meta-label model
+python -m crypto_agent.cli train-meta
+
+# Enable meta-label gate
+CRYPTO_AGENT_MODEL__META_LABEL_ENABLED=true \
+  python -m crypto_agent.cli snapshot --symbol BTCUSDT
+
+# Fractional differencing + slippage model are automatic
+python -m crypto_agent.cli backtest --symbol BTCUSDT
+```
+
+### Known Issues (Session 5)
+
+1. **Fractional differencing window**: Fixed at 60 weights. For <100 candles, loses ~60% data. Reduce window param or increase fetch limit.
+2. **Meta-label cold start**: Returns PoP=1.0 (no gate) until `train-meta` run. Needs ≥50 completed BUY/SELL predictions.
+3. **Meta-label training source**: Uses AccuracyTracker records only. Consider adding backtest bootstrap.
+4. **Slippage volume proxy**: Falls back to 1.0 if volumes not provided to `run_from_signals()`.
+5. **Impact cap**: 2% ceiling prevents unrealistic costs on thin order books.
+
+---
+
+## Session 6 (2026-06-18) — Market Advisor: Natural Language Q&A
+
+### Features Added
+
+| Feature | Files | Description |
+|---------|-------|-------------|
+| MarketAdvisor module | `advisor.py` (new) | Question classifier (market/indicators/roi/general), context gatherer, LLM prompt builder, structured fallback. Answers user questions grounded in live market data |
+| CLI `ask` subcommand | `cli.py` | `python -m crypto_agent.cli ask "Why is RSI overbought?"` — asks a question, gets structured or LLM answer |
+| Web `POST /api/ask` | `routes.py` | JSON endpoint accepting `{"question": "..."}` → returns answer + category + context_summary |
+| Chat UI widget | `index.html` | Floating chat button (bottom-right), slide-up panel with suggestion buttons, message history, typing indicator, streaming answer display |
+
+### Files Changed / Created
+
+| File | Change |
+|------|--------|
+| `advisor.py` | **NEW** — `MarketAdvisor` class + `_classify()`, `_get_price_context()`, `_get_indicator_context()`, `_get_roi_context()`, `_get_news_context()`, `_build_prompt()`, `_build_structured_answer()`, `_call_llm()` |
+| `cli.py` | Added `ask` subcommand with `--save` flag (logs to `data/advisor_log.csv`) |
+| `routes.py` | Added `POST /api/ask` endpoint, imports `MarketAdvisor` |
+| `index.html` | Added chat widget CSS (~130 lines), HTML toggle+panel, JS functions (`toggleChat`, `sendChat`, `addMsg`, `showTyping`, `askSuggestion`) |
+
+### How It Works
+
+1. Question classified by keywords → `market`, `indicators`, `roi`, or `general`
+2. Context gathered based on category (price, indicators, ROI stats, news)
+3. Prompt built with structured data + question
+4. LLM called if configured (reuses NewsConfig DeepSeek settings)
+5. Falls back to structured text answer showing relevant data sections
+
+### ROI Context
+
+When user asks about ROI/performance, advisor computes from AccuracyTracker records:
+- Total predictions, trades executed
+- Win rate, total return, avg return/trade
+- Best/worst trade, approx Sharpe (annualized)
+- Profit factor, recent 20-trade win rate/avg return
+
+### Usage
+
+```bash
+# CLI — structured answer (no LLM needed)
+python -m crypto_agent.cli ask "What does RSI indicate?"
+python -m crypto_agent.cli ask "What is my ROI?"
+python -m crypto_agent.cli ask "Summarize the current market" --save
+
+# CLI — LLM-powered answer (with API key)
+CRYPTO_AGENT_NEWS__MODE=llm CRYPTO_AGENT_NEWS__LLM_API_KEY="sk-..." \
+  python -m crypto_agent.cli ask "Why is the market bearish?"
+
+# Web
+# Open http://localhost:8000 → click chat button (bottom-right)
+# Type question or click suggestions
+```
+
+### Bugs Fixed (Session 6)
+
+| Bug | Root Cause | Fix |
+|-----|-----------|------|
+| Chat returns `405 Method Not Allowed` on `/api/ask` | `server.py` mounted `StaticFiles` at `/` with `html=True` — Starlette's static file handler catches all non-GET requests to unknown paths and returns 405 before the API router can handle them | Replaced root StaticFiles mount with a catch-all `@app.get("/{full_path:path}")` route that serves index.html for non-API paths. API routes at `/api/*` are unaffected because they're registered before the catch-all |
+
+### Files Changed (Session 6 fix)
+
+| File | Change |
+|------|--------|
+| `server.py` | Removed `app.mount("/", StaticFiles(...))`. Added `@app.get("/")` and `@app.get("/{full_path:path}")` catch-all that serves index.html for non-API GET paths. Removed `StaticFiles` import, added top-level `HTTPException` import |
+
+### Known Issues (Session 6)
+
+1. **LLM requires API key**: Without `LLM_API_KEY`, uses structured fallback (text-only, no AI). Still informative — shows RSI, MACD, EMA, Bollinger values.
+2. **Question classification simple**: Keyword-based. "What's my PnL?" classified as ROI. "Tell me about RSI" classified as indicators. Edge cases fall to "general" which shows all available data.
+3. **ROI context needs completed trades**: If `AccuracyTracker` has no completed records (actual_action set), ROI shows predictions count but no trade stats. Run snapshots first.
+4. **No multi-turn context**: Each question is independent. No conversation memory.
 
 ---
 
@@ -596,6 +749,17 @@ python -m crypto_agent.cli snapshot --symbol SOLUSDT
 
 # Futures mode (env overrides)
 CRYPTO_AGENT_TRADING_MODE=futures CRYPTO_AGENT_LEVERAGE=5 \
+  python -m crypto_agent.cli snapshot --symbol BTCUSDT
+
+# Market Q&A
+python -m crypto_agent.cli ask "What does RSI indicate?"
+python -m crypto_agent.cli ask "What is my ROI?" --save
+
+# Train corrective AI meta-label model
+python -m crypto_agent.cli train-meta
+
+# Meta-label gate (after training)
+CRYPTO_AGENT_MODEL__META_LABEL_ENABLED=true \
   python -m crypto_agent.cli snapshot --symbol BTCUSDT
 
 # Tests
