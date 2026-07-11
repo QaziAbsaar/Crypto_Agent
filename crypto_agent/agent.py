@@ -22,7 +22,11 @@ import numpy as np
 
 from crypto_agent.accuracy import AccuracyTracker, PredictionRecord
 from crypto_agent.config import Config, load_config
-from crypto_agent.features import compute_feature_snapshot, compute_features
+from crypto_agent.features import (
+    INTERVAL_MINUTES,
+    compute_features,
+    load_pipeline,
+)
 from crypto_agent.market_data import (
     Candle,
     fetch_all_intervals,
@@ -37,7 +41,10 @@ from crypto_agent.stream import BinanceStream, CandleBuffer
 
 log = logging.getLogger(__name__)
 
-DEFAULT_INTERVALS = ["1m", "3m", "5m", "10m", "15m", "30m", "1h", "4h", "1d"]
+# NOTE: Binance has no "10m" kline interval — do not add it here, the API
+# returns 400 Bad Request for it. (10m can still be aggregated locally
+# from 1m candles by CandleBuffer.)
+DEFAULT_INTERVALS = ["1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d"]
 
 
 class Agent:
@@ -54,6 +61,9 @@ class Agent:
         self._meta_label: MetaLabelModel | None = None
         self._buffer: CandleBuffer | None = None
         self._stream: BinanceStream | None = None
+        self._news_analyzer = None
+        self._feature_pipeline: dict | None = None
+        self._pipeline_checked = False
 
     # ------------------------------------------------------------------
     # Lazy properties
@@ -76,6 +86,29 @@ class Agent:
         return self._accuracy
 
     @property
+    def feature_pipeline(self) -> dict | None:
+        """Fitted feature pipeline (PCA + columns) saved at training time.
+
+        Guarantees inference runs in the exact feature space the models
+        were trained on. None if no training has happened yet.
+        """
+        if not self._pipeline_checked:
+            self._feature_pipeline = load_pipeline()
+            self._pipeline_checked = True
+            if self._feature_pipeline:
+                n = self._feature_pipeline.get("n_features")
+                if n:
+                    self.config.model.n_features = int(n)
+                log.info("Loaded feature pipeline (%d features)", n or -1)
+        return self._feature_pipeline
+
+    def reset_models(self) -> None:
+        """Force reload of predictor + feature pipeline (e.g. after retrain)."""
+        self._predictor = None
+        self._feature_pipeline = None
+        self._pipeline_checked = False
+
+    @property
     def meta_label(self) -> MetaLabelModel:
         if self._meta_label is None:
             self._meta_label = MetaLabelModel(
@@ -94,7 +127,10 @@ class Agent:
     # ------------------------------------------------------------------
 
     async def analyze_snapshot(
-        self, symbol: str | None = None, explain: bool = False
+        self,
+        symbol: str | None = None,
+        explain: bool = False,
+        candles_by_interval: dict[str, list[Candle]] | None = None,
     ) -> dict[str, Any]:
         """Single snapshot analysis using REST API.
 
@@ -105,51 +141,53 @@ class Agent:
 
         Args:
             symbol: Trading pair (default from config).
-            explain: If True, generates LLM/structured explanation string
+            explain: If True, generates LLM/structured explanation
                      (requires ``candles_by_interval`` internally).
+            candles_by_interval: Pre-fetched candles (skips re-fetching —
+                useful for callers that already have the data).
         """
         sym = (symbol or self.config.symbol).upper()
         log.info("Analyzing snapshot for %s", sym)
 
-        # Fetch candles for all intervals concurrently
-        candles_by_interval = await fetch_all_intervals(
-            sym, self.intervals, self.config.max_candles_per_interval,
-            use_futures=self.config.trading_mode == "futures",
-        )
+        # Fetch candles for all intervals concurrently (unless provided)
+        if candles_by_interval is None:
+            candles_by_interval = await fetch_all_intervals(
+                sym, self.intervals, self.config.max_candles_per_interval,
+                use_futures=self.config.trading_mode == "futures",
+            )
 
-        if not candles_by_interval:
+        if not candles_by_interval or self.base_interval not in candles_by_interval:
             raise RuntimeError(f"Failed to fetch any candle data for {sym}")
 
-        latest = candles_by_interval[self.base_interval][-1]
-        closes = np.array([c.close for c in candles_by_interval[self.base_interval]])
+        base_candles = candles_by_interval[self.base_interval]
+        latest = base_candles[-1]
+        closes = np.array([c.close for c in base_candles])
 
-        # Compute multi-timeframe features
+        # Resolve pending prediction outcomes now that time has passed
+        self._resolve_pending_outcomes(sym, base_candles)
+
+        # Compute multi-timeframe features in the training feature space
+        pipeline = self.feature_pipeline
         try:
-            feature_df = compute_feature_snapshot(candles_by_interval)
+            feature_df = compute_features(
+                candles_by_interval,
+                base_interval=self.base_interval,
+                n_pca_components=self.config.model.pca_components,
+                fitted_pca=pipeline.get("pca") if pipeline else None,
+                fitted_columns=pipeline.get("columns") if pipeline else None,
+            )
         except Exception as exc:
             log.warning("Feature computation failed: %s. Falling back to rules.", exc)
-            return self._rule_analysis(sym, candles_by_interval[self.base_interval])
+            return self._rule_analysis(sym, base_candles)
 
         # ML prediction
-        if self.predictor.is_ready():
-            if feature_df.shape[1] < self.config.model.n_features:
-                # Pad with zeros if feature count mismatch
-                padded = np.zeros((1, self.config.model.n_features))
-                padded[0, :feature_df.shape[1]] = feature_df.values[0]
-                feature_2d = padded
-            else:
-                feature_2d = feature_df.values
-
-            # Create 3D sequence for LSTM (duplicate the 2D vector)
-            seq_len = self.config.model.lstm_seq_length
-            feature_3d = np.tile(feature_2d, (seq_len, 1)).T  # (seq_len, n_features)
-            feature_3d = np.expand_dims(feature_3d, axis=0)  # (1, seq_len, n_features)
-
+        if self.predictor.is_ready() and not feature_df.empty:
+            feature_2d, feature_3d = self._build_model_inputs(feature_df)
             prediction = self.predictor.predict(feature_2d, feature_3d)
         else:
             # Fallback: rule-based prediction
             log.info("ML models not trained. Using rule-based scoring.")
-            return self._rule_analysis(sym, candles_by_interval[self.base_interval])
+            return self._rule_analysis(sym, base_candles)
 
         # Risk metrics
         risk = compute_risk_metrics(
@@ -192,27 +230,14 @@ class Agent:
         # News
         news = self._get_news(sym)
 
-        # Record prediction for accuracy tracking
-        # Compute actual action from recent price change within candle window
-        if len(closes) > self.config.prediction_horizon:
-            lookback = min(self.config.prediction_horizon, len(closes) - 1)
-            actual_return = (closes[-1] - closes[-(lookback + 1)]) / closes[-(lookback + 1)]
-            threshold = self.config.prediction_threshold
-            if actual_return >= threshold:
-                actual_action = "BUY"
-            elif actual_return <= -threshold:
-                actual_action = "SELL"
-            else:
-                actual_action = "HOLD"
-        else:
-            actual_action = None
-
+        # Record prediction as *pending* — its outcome is resolved on a
+        # later run once the prediction horizon has elapsed, using the real
+        # forward price move (see _resolve_pending_outcomes).
         self.accuracy.record(
             symbol=sym,
             predicted_action=prediction.action,
             confidence=prediction.confidence,
             regime=risk.regime,
-            actual_action=actual_action,
         )
 
         result = self._format_output(
@@ -273,12 +298,7 @@ class Agent:
         if self._buffer is None:
             return
 
-        completed = self._buffer.on_1m_candle(candle)
-
-        # When any higher interval completes, run prediction
-        # but at minimum run on every 1m candle
-        if "1m" not in completed:
-            return
+        self._buffer.on_1m_candle(candle)
 
         # Build candles dict from buffer
         candles_by_interval = {
@@ -286,8 +306,15 @@ class Agent:
             for interval in self.intervals
         }
 
+        pipeline = self.feature_pipeline
         try:
-            feature_df = compute_feature_snapshot(candles_by_interval)
+            feature_df = compute_features(
+                candles_by_interval,
+                base_interval=self.base_interval,
+                n_pca_components=self.config.model.pca_components,
+                fitted_pca=pipeline.get("pca") if pipeline else None,
+                fitted_columns=pipeline.get("columns") if pipeline else None,
+            )
         except Exception as exc:
             log.warning("Live feature computation error: %s", exc)
             return
@@ -299,11 +326,7 @@ class Agent:
 
         # ML prediction
         if self.predictor.is_ready():
-            feature_2d = feature_df.values
-            seq_len = self.config.model.lstm_seq_length
-            n_features = feature_2d.shape[1]
-            feature_3d = np.tile(feature_2d, (seq_len, 1)).T
-            feature_3d = np.expand_dims(feature_3d, axis=0)
+            feature_2d, feature_3d = self._build_model_inputs(feature_df)
             prediction = self.predictor.predict(feature_2d, feature_3d)
         else:
             log.info("Live mode: models not ready, skipping ML prediction")
@@ -337,6 +360,59 @@ class Agent:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    def _build_model_inputs(
+        self, feature_df: Any
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Build (XGBoost 2D, LSTM 3D) inputs from the feature matrix.
+
+        XGBoost gets the most recent row: shape (1, n_features).
+        LSTM gets the last ``seq_len`` real rows: shape (1, seq_len,
+        n_features) — an actual temporal sequence, not a tiled copy of a
+        single vector. If history is shorter than seq_len, the earliest
+        row is repeated to pad the front.
+        """
+        values = feature_df.values.astype(np.float32)
+        n_target = self.config.model.n_features
+
+        # Pad/trim feature dimension only if no pipeline guaranteed the width
+        n = values.shape[1]
+        if n < n_target:
+            padded = np.zeros((values.shape[0], n_target), dtype=np.float32)
+            padded[:, :n] = values
+            values = padded
+        elif n > n_target:
+            values = values[:, :n_target]
+
+        feature_2d = values[-1:].copy()
+
+        seq_len = self.config.model.lstm_seq_length
+        if len(values) >= seq_len:
+            seq = values[-seq_len:]
+        else:
+            pad_rows = np.repeat(values[:1], seq_len - len(values), axis=0)
+            seq = np.vstack([pad_rows, values])
+        feature_3d = seq[np.newaxis, :, :]  # (1, seq_len, n_features)
+
+        return feature_2d, feature_3d
+
+    def _resolve_pending_outcomes(
+        self, symbol: str, base_candles: list[Candle]
+    ) -> None:
+        """Resolve pending prediction outcomes using real forward returns."""
+        try:
+            base_minutes = INTERVAL_MINUTES.get(self.base_interval, 1)
+            horizon_minutes = self.config.prediction_horizon * base_minutes
+            resolved = self.accuracy.resolve_pending(
+                base_candles,
+                horizon_minutes=horizon_minutes,
+                threshold=self.config.prediction_threshold,
+                symbol=symbol,
+            )
+            if resolved:
+                log.info("Resolved %d pending prediction outcomes", resolved)
+        except Exception as exc:
+            log.warning("Failed to resolve pending outcomes: %s", exc)
+
     def _rule_analysis(
         self,
         symbol: str,
@@ -346,10 +422,17 @@ class Agent:
         from crypto_agent.agent import _legacy_analyze
         return _legacy_analyze(symbol)
 
-    def _get_news(self, symbol: str) -> NewsDigest:
-        """Fetch and analyze news using configured feeds."""
+    def _get_news(self, symbol: str) -> Any:
+        """Fetch and analyze news using the configured sentiment mode.
+
+        Honors ``config.news.mode`` (keyword / finbert / llm) via
+        NewsSentimentAnalyzer. Falls back to a neutral digest on failure.
+        """
         try:
-            return fetch_news_digest(
+            if self._news_analyzer is None:
+                from crypto_agent.news_sentiment import NewsSentimentAnalyzer
+                self._news_analyzer = NewsSentimentAnalyzer(self.config.news)
+            return self._news_analyzer.analyze(
                 symbol,
                 feeds=self.config.news.feeds,
                 max_items=self.config.news.max_headlines,

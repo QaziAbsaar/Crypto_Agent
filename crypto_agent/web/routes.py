@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any
@@ -85,13 +86,15 @@ async def run_snapshot(request: Request, body: dict | None = None) -> dict:
 
     async def _snapshot():
         agent = Agent(request.app.state.config)
-        # Fetch candles to compute indicators
+        # Fetch candles once — reused for analysis and indicator display
         candles_by_interval = await fetch_all_intervals(
             symbol, request.app.state.config.intervals,
             request.app.state.config.max_candles_per_interval,
             use_futures=request.app.state.config.trading_mode == "futures",
         )
-        result = await agent.analyze_snapshot(symbol, explain=explain)
+        result = await agent.analyze_snapshot(
+            symbol, explain=explain, candles_by_interval=candles_by_interval,
+        )
 
         # Compute indicator snapshot for the UI
         base_interval = request.app.state.config.base_interval
@@ -147,14 +150,16 @@ async def run_ai_analysis(request: Request, body: dict | None = None) -> dict:
     async def _analyze():
         agent = Agent(cfg)
 
-        # Fetch candles for explain + indicators
+        # Fetch candles once — reused for analysis, explain and indicators
         candles_by_interval = await fetch_all_intervals(
             symbol, cfg.intervals, cfg.max_candles_per_interval,
             use_futures=cfg.trading_mode == "futures",
         )
 
         # Run analysis with LLM explanation
-        result = await agent.analyze_snapshot(symbol, explain=True)
+        result = await agent.analyze_snapshot(
+            symbol, explain=True, candles_by_interval=candles_by_interval,
+        )
 
         # Compute indicator snapshot for dashboard
         base_interval = cfg.base_interval
@@ -258,15 +263,23 @@ async def run_train(request: Request, body: dict | None = None) -> dict:
         if not base_candles or len(base_candles) < 100:
             raise RuntimeError(f"Insufficient candle data for {symbol}")
 
-        closes = np.array([c.close for c in base_candles])
-
         task_mgr.set_progress(task_id, "computing features…")
+        import pandas as pd
         from crypto_agent.features import compute_features
-        feature_df = compute_features(candles_by_interval, base_interval=cfg.base_interval)
+        feature_df, feature_pipeline = compute_features(
+            candles_by_interval,
+            base_interval=cfg.base_interval,
+            n_pca_components=cfg.model.pca_components,
+            return_pipeline=True,
+        )
         features_2d = feature_df.values.astype(np.float32)
 
-        # Align closes to feature matrix length
-        closes_aligned = closes[-len(features_2d):]
+        # Align closes to feature rows by timestamp
+        close_series = pd.Series(
+            [c.close for c in base_candles],
+            index=pd.DatetimeIndex([c.close_time for c in base_candles]),
+        )
+        closes_aligned = close_series.reindex(feature_df.index).values
         cfg.model.n_features = features_2d.shape[1]
 
         task_mgr.set_progress(task_id, f"training with {n_splits} walk-forward splits…")
@@ -275,6 +288,7 @@ async def run_train(request: Request, body: dict | None = None) -> dict:
             features_2d, closes_aligned, n_splits=n_splits,
             prediction_horizon=cfg.prediction_horizon,
             prediction_threshold=cfg.prediction_threshold,
+            feature_pipeline=feature_pipeline,
         )
 
         lstm_accs = [r.accuracy for r in results["lstm"]]
@@ -500,7 +514,10 @@ async def get_indicators(request: Request, symbol: str | None = None) -> dict:
     cfg = request.app.state.config
     sym = symbol or cfg.symbol
 
-    candles = await fetch_klines_async(sym, interval="1h", limit=100)
+    candles = await fetch_klines_async(
+        sym, interval="1h", limit=100,
+        use_futures=cfg.trading_mode == "futures",
+    )
     if len(candles) < 60:
         raise HTTPException(400, f"Not enough candle data for {sym}")
 
@@ -528,14 +545,16 @@ async def get_indicators(request: Request, symbol: str | None = None) -> dict:
 
 @router.get("/price")
 async def get_price(request: Request, symbol: str | None = None) -> dict:
-    """Get latest price."""
+    """Get latest price + true 24h change (25 hourly candles)."""
     cfg = request.app.state.config
     sym = symbol or cfg.symbol
-    candles = await fetch_klines_async(sym, interval="1m", limit=50)
+    use_futures = cfg.trading_mode == "futures"
+    candles = await fetch_klines_async(sym, interval="1h", limit=50, use_futures=use_futures)
     if not candles:
         raise HTTPException(400, f"No price data for {sym}")
     current = candles[-1]
-    prev = candles[0] if len(candles) > 1 else current
+    # Candle ~24h ago (24 hourly candles back)
+    prev = candles[-25] if len(candles) >= 25 else candles[0]
     change_pct = ((current.close - prev.close) / prev.close * 100) if prev.close else 0
     return {
         "symbol": sym,
@@ -596,7 +615,11 @@ async def websocket_price(ws: WebSocket):
         while True:
             try:
                 sym = cfg.symbol
-                data = fetch_ticker_price(sym, use_futures=cfg.trading_mode == "futures")
+                # fetch_ticker_price is blocking urllib — run off the event
+                # loop so the whole server doesn't stall every tick.
+                data = await asyncio.to_thread(
+                    fetch_ticker_price, sym, cfg.trading_mode == "futures",
+                )
                 price = float(data.get("price", 0))
                 await ws.send_json({
                     "type": "price",

@@ -35,10 +35,8 @@ import numpy as np
 
 from crypto_agent.agent import Agent
 from crypto_agent.config import Config, load_config
-from crypto_agent.explain import generate_explanation
 from crypto_agent.market_data import fetch_all_intervals
 from crypto_agent.news import fetch_news_digest
-from crypto_agent.risk import compute_risk_metrics
 
 log = logging.getLogger(__name__)
 
@@ -147,17 +145,31 @@ class AutoLoopAgent:
         """Run training pipeline."""
         from crypto_agent.models.trainer import Trainer
         from crypto_agent.features import compute_features
+        from crypto_agent.market_data import fetch_klines_paginated
         import pandas as pd
 
+        use_futures = self.config.trading_mode == "futures"
         intervals = self.config.intervals
         candles_by_interval = await fetch_all_intervals(
-            symbol, intervals, self.config.max_candles_per_interval
+            symbol, intervals, self.config.max_candles_per_interval,
+            use_futures=use_futures,
         )
 
-        feature_df = compute_features(
+        # Deepen base-interval history via pagination for more samples
+        try:
+            base_deep = await fetch_klines_paginated(
+                symbol, self.config.base_interval, 3000, use_futures=use_futures,
+            )
+            if base_deep:
+                candles_by_interval[self.config.base_interval] = base_deep
+        except Exception as exc:
+            log.warning("Paginated fetch failed (%s); using single page", exc)
+
+        feature_df, feature_pipeline = compute_features(
             candles_by_interval,
             base_interval=self.config.base_interval,
             n_pca_components=self.config.model.pca_components,
+            return_pipeline=True,
         )
 
         base_candles = candles_by_interval.get(self.config.base_interval, [])
@@ -177,13 +189,14 @@ class AutoLoopAgent:
             features_2d, closes_aligned, n_splits=4,
             prediction_horizon=self.config.prediction_horizon,
             prediction_threshold=self.config.prediction_threshold,
+            feature_pipeline=feature_pipeline,
         )
 
         lstm_accs = [r.accuracy for r in results.get("lstm", [])]
         xgb_accs = [r.accuracy for r in results.get("xgb", [])]
 
-        # Force agent to reload predictor on next access
-        self._agent._predictor = None
+        # Force agent to reload predictor + feature pipeline on next access
+        self._agent.reset_models()
 
         return {
             "lstm_avg_accuracy": float(np.mean(lstm_accs)) if lstm_accs else 0,
@@ -274,12 +287,18 @@ Respond with JSON:
     # ------------------------------------------------------------------
 
     async def _cycle(self, symbol: str) -> dict[str, Any]:
-        """Single prediction cycle."""
+        """Single prediction cycle — delegates to Agent.analyze_snapshot.
+
+        The agent handles feature computation (in the training feature
+        space), prediction, risk, meta-label gating, news, accuracy
+        tracking and explanation. This wrapper just times and reshapes.
+        """
         timestamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-        # 1. Fetch data
+        # Fetch data once, pass through to the agent
         candles_by_interval = await fetch_all_intervals(
-            symbol, self.config.intervals, self.config.max_candles_per_interval
+            symbol, self.config.intervals, self.config.max_candles_per_interval,
+            use_futures=self.config.trading_mode == "futures",
         )
         if not candles_by_interval:
             raise RuntimeError("Failed to fetch candle data")
@@ -290,94 +309,21 @@ Respond with JSON:
 
         price = base_candles[-1].close
 
-        # 2. Feature computation + prediction (reuse Agent internals)
-        from crypto_agent.features import compute_feature_snapshot
-
         try:
-            feature_df = compute_feature_snapshot(candles_by_interval)
+            result = await self._agent.analyze_snapshot(
+                symbol, explain=True, candles_by_interval=candles_by_interval,
+            )
         except Exception as exc:
-            log.warning("Feature computation failed: %s", exc)
+            log.warning("Cycle analysis failed: %s", exc)
             return {"timestamp": timestamp, "price": price, "error": str(exc)}
-
-        if not self._agent.predictor.is_ready():
-            return {"timestamp": timestamp, "price": price, "error": "models not ready"}
-
-        if feature_df.shape[1] < self.config.model.n_features:
-            padded = np.zeros((1, self.config.model.n_features))
-            padded[0, :feature_df.shape[1]] = feature_df.values[0]
-            feature_2d = padded
-        else:
-            feature_2d = feature_df.values
-
-        seq_len = self.config.model.lstm_seq_length
-        feature_3d = np.tile(feature_2d, (seq_len, 1)).T
-        feature_3d = np.expand_dims(feature_3d, axis=0)
-
-        # 3. Predict
-        prediction = self._agent.predictor.predict(feature_2d, feature_3d)
-
-        # 4. Risk
-        closes = np.array([c.close for c in base_candles])
-        risk = compute_risk_metrics(
-            closes,
-            confidence=prediction.confidence,
-            config=self.config.risk,
-        )
-
-        # 5. News
-        try:
-            news = self._agent._get_news(symbol)
-        except Exception as exc:
-            log.warning("News fetch failed: %s", exc)
-            from crypto_agent.news import NewsDigest
-            news = NewsDigest(items=[], score=0.0, label="neutral")
-
-        # 6. Explanation
-        pred_dict = {
-            "action": prediction.action,
-            "confidence": prediction.confidence,
-            "probabilities": prediction.probabilities,
-            "regime": prediction.regime,
-            "lstm_contribution": prediction.lstm_contribution,
-            "xgb_contribution": prediction.xgb_contribution,
-        }
-        risk_dict = {
-            "regime": risk.regime,
-            "var_95": risk.var_95,
-            "var_99": risk.var_99,
-            "cvar_95": risk.cvar_95,
-            "kelly_fraction": risk.kelly_fraction,
-            "position_size_pct": risk.position_size_pct,
-        }
-        news_dict = {
-            "sentiment": news.label,
-            "score": news.score,
-            "headlines": [{"title": item.title, "source": item.source} for item in news.items[:5]],
-        }
-
-        explanation = await generate_explanation(
-            candles_by_interval=candles_by_interval,
-            prediction=pred_dict,
-            risk=risk_dict,
-            news=news_dict,
-            config=self.config,
-        )
-
-        # 7. Record for accuracy tracking
-        self._agent.accuracy.record(
-            symbol=symbol,
-            predicted_action=prediction.action,
-            confidence=prediction.confidence,
-            regime=risk.regime,
-        )
 
         return {
             "timestamp": timestamp,
-            "price": round(price, 2),
-            "prediction": pred_dict,
-            "risk": risk_dict,
-            "news": news_dict,
-            "explanation": explanation,
+            "price": result.get("price", round(price, 2)),
+            "prediction": result.get("prediction", {}),
+            "risk": result.get("risk", {}),
+            "news": result.get("news", {}),
+            "explanation": result.get("explanation", {}),
         }
 
     # ------------------------------------------------------------------
@@ -396,6 +342,15 @@ Respond with JSON:
                 "regime", "news_sentiment", "explanation",
             ])
 
+    @staticmethod
+    def _explanation_text(explanation: Any) -> str:
+        """Flatten an explanation (dict from generate_explanation, or str)."""
+        if isinstance(explanation, dict):
+            advice = explanation.get("advice", "")
+            summary = explanation.get("summary", "")
+            return f"[{advice}] {summary}".strip()
+        return str(explanation or "")
+
     def _log_cycle(self, result: dict[str, Any]) -> None:
         """Append cycle result to CSV log."""
         try:
@@ -410,7 +365,7 @@ Respond with JSON:
                     pred.get("confidence", ""),
                     pred.get("regime", ""),
                     news.get("sentiment", ""),
-                    (result.get("explanation", "") or "")[:200],
+                    self._explanation_text(result.get("explanation"))[:200],
                 ])
         except Exception as exc:
             log.warning("Failed to log cycle: %s", exc)
@@ -445,13 +400,13 @@ Respond with JSON:
         conf = pred.get("confidence", 0)
         regime = pred.get("regime", "?")
         news_sent = news.get("sentiment", "?")
-        expl = result.get("explanation", "")
+        expl = self._explanation_text(result.get("explanation"))
 
         print(f"[{ts}] ${price:,.2f} | {action} ({conf:.1%}) | "
               f"regime={regime} | news={news_sent}")
 
         if expl:
             first_line = expl.split("\n")[0]
-            print(f"  → {first_line[:120]}")
+            print(f"  -> {first_line[:120]}")
 
 

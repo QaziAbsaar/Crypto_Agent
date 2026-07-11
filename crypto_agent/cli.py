@@ -77,6 +77,10 @@ def main() -> int:
     _add_symbol_arg(train)
     train.add_argument("--force", action="store_true", help="Force retrain")
     train.add_argument("--splits", type=int, default=4, help="Walk-forward splits")
+    train.add_argument(
+        "--history", type=int, default=3000,
+        help="Base-interval candles to fetch for training (paged, >1000 allowed)",
+    )
 
     # --- status ---
     status = sub.add_parser("status", help="Show model accuracy stats")
@@ -254,30 +258,47 @@ async def _async_train(args: argparse.Namespace) -> int:
     """Async training implementation using proper feature pipeline."""
     try:
         from crypto_agent.models.trainer import Trainer
-        from crypto_agent.market_data import fetch_all_intervals
+        from crypto_agent.market_data import fetch_all_intervals, fetch_klines_paginated
         from crypto_agent.features import compute_features
         import numpy as np
         import pandas as pd
 
         config = load_config()
         config.symbol = args.symbol
+        use_futures = config.trading_mode == "futures"
         print(f"Training models for {config.symbol}…")
 
         # Fetch multi-interval candles (same as inference pipeline)
         intervals = config.intervals or ["1m", "5m", "15m", "1h", "4h", "1d"]
         candles_by_interval = await fetch_all_intervals(
-            config.symbol, intervals, config.max_candles_per_interval
+            config.symbol, intervals, config.max_candles_per_interval,
+            use_futures=use_futures,
         )
 
         if not candles_by_interval:
             print("Failed to fetch candle data")
             return 1
 
+        # Deepen base-interval history via pagination — more training samples
+        history = max(getattr(args, "history", 3000), config.max_candles_per_interval)
+        if history > config.max_candles_per_interval:
+            try:
+                base_deep = await fetch_klines_paginated(
+                    config.symbol, config.base_interval, history,
+                    use_futures=use_futures,
+                )
+                if base_deep:
+                    candles_by_interval[config.base_interval] = base_deep
+                    print(f"Fetched {len(base_deep)} {config.base_interval} candles for training")
+            except Exception as exc:
+                log.warning("Paginated fetch failed (%s); using single page", exc)
+
         # Compute features using the real indicator pipeline (with PCA)
-        feature_df = compute_features(
+        feature_df, feature_pipeline = compute_features(
             candles_by_interval,
             base_interval=config.base_interval,
             n_pca_components=config.model.pca_components,
+            return_pipeline=True,
         )
 
         if feature_df.empty or len(feature_df) < 100:
@@ -310,6 +331,7 @@ async def _async_train(args: argparse.Namespace) -> int:
             n_splits=args.splits,
             prediction_horizon=config.prediction_horizon,
             prediction_threshold=config.prediction_threshold,
+            feature_pipeline=feature_pipeline,
         )
 
         print(f"\nTraining Results:")
@@ -590,8 +612,18 @@ def _print_snapshot(result: dict) -> None:
     explanation = result.get("explanation")
     if explanation:
         print(f"\n  EXPLANATION:")
-        for line in explanation.split("\n"):
-            print(f"    {line}")
+        if isinstance(explanation, dict):
+            advice = explanation.get("advice", "?")
+            conviction = explanation.get("conviction", "?")
+            print(f"    Advice: {advice} (conviction: {conviction})")
+            for line in str(explanation.get("summary", "")).split("\n"):
+                print(f"    {line}")
+            reasoning = explanation.get("reasoning")
+            if reasoning:
+                print(f"    Reasoning: {reasoning}")
+        else:
+            for line in str(explanation).split("\n"):
+                print(f"    {line}")
 
     print(f"\n  {result.get('disclaimer', '')}")
     print(f"{'='*60}\n")
