@@ -108,6 +108,66 @@ async def fetch_klines_async(
     return [_parse_kline(row) for row in payload]
 
 
+async def fetch_klines_paginated(
+    symbol: str,
+    interval: str = "1m",
+    total: int = 3000,
+    client: httpx.AsyncClient | None = None,
+    use_futures: bool = False,
+) -> list[Candle]:
+    """Fetch more than 1000 candles by paging backwards with ``endTime``.
+
+    Binance caps each request at 1000 candles; this stitches consecutive
+    pages together (oldest first) until ``total`` candles are collected
+    or history runs out.
+    """
+    if total <= 1000:
+        return await fetch_klines_async(symbol, interval, max(total, 50), client, use_futures)
+
+    own_client = client is None
+    cl = client or httpx.AsyncClient(timeout=30)
+    url = _klines_url(use_futures)
+    pages: list[list[Candle]] = []
+    collected = 0
+    end_time_ms: int | None = None
+
+    try:
+        while collected < total:
+            limit = min(1000, total - collected)
+            if limit < 50:
+                limit = 50  # API floor used elsewhere; extra rows trimmed below
+            params: dict[str, Any] = {
+                "symbol": symbol.upper(),
+                "interval": interval,
+                "limit": limit,
+            }
+            if end_time_ms is not None:
+                params["endTime"] = end_time_ms
+
+            response = await cl.get(url, params=params, timeout=30)
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict) and "msg" in payload:
+                raise RuntimeError(f"Binance error: {payload['msg']}")
+
+            page = [_parse_kline(row) for row in payload]
+            if not page:
+                break  # no more history
+            pages.append(page)
+            collected += len(page)
+            # Next page ends just before the oldest candle we have
+            end_time_ms = int(page[0].open_time.timestamp() * 1000) - 1
+            if len(page) < limit:
+                break  # history exhausted
+    finally:
+        if own_client:
+            await cl.aclose()
+
+    # Pages were fetched newest→oldest; flatten oldest-first and trim
+    candles: list[Candle] = [c for page in reversed(pages) for c in page]
+    return candles[-total:]
+
+
 async def fetch_all_intervals(
     symbol: str,
     intervals: list[str],
