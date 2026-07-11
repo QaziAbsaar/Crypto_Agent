@@ -160,6 +160,7 @@ class Trainer:
         n_splits: int = 4,
         prediction_horizon: int = 12,
         prediction_threshold: float = 0.005,
+        feature_pipeline: dict | None = None,
     ) -> dict[str, list[TrainResult]]:
         """Run walk-forward training for both models.
 
@@ -169,6 +170,9 @@ class Trainer:
             n_splits: Number of walk-forward windows.
             prediction_horizon: Candles ahead to look for label generation.
             prediction_threshold: Min price change to trigger BUY/SELL label.
+            feature_pipeline: Fitted feature pipeline dict (PCA + columns)
+                to persist alongside the models so inference reproduces the
+                exact training feature space.
 
         Returns:
             Dict with "lstm" and "xgb" result lists.
@@ -179,6 +183,12 @@ class Trainer:
             horizon=prediction_horizon,
             threshold=prediction_threshold,
         )
+
+        # Drop the trailing `horizon` rows: they have no future price, so
+        # generate_labels marks them HOLD — training on them injects noise.
+        if len(features_2d) > prediction_horizon:
+            features_2d = features_2d[:-prediction_horizon]
+            labels = labels[:-prediction_horizon]
 
         # Build sequences for LSTM
         X_seq, y_seq = create_sequences(
@@ -198,9 +208,14 @@ class Trainer:
             # --- Train LSTM ---
             if len(X_seq) > self.config.lstm_seq_length:
                 log.info("Training LSTM split %d…", i + 1)
+                # Sequence i spans features[i : i+seq_len]; stop training
+                # sequences seq_len early so no train window bleeds into
+                # the validation region.
+                seq_len = self.config.lstm_seq_length
+                lstm_tr_e = max(tr_s, tr_e - seq_len)
                 lstm_history = self.lstm.train(
-                    X_seq[tr_s:tr_e],
-                    y_seq[tr_s:tr_e],
+                    X_seq[tr_s:lstm_tr_e],
+                    y_seq[tr_s:lstm_tr_e],
                     X_seq[val_s:val_e] if val_e <= len(X_seq) else None,
                     y_seq[val_s:val_e] if val_e <= len(y_seq) else None,
                 )
@@ -214,12 +229,15 @@ class Trainer:
                 ))
 
             # --- Train XGBoost ---
+            # XGBoost sees one row per timestep, so its labels must be the
+            # row-aligned `labels` array. (y_seq is shifted by seq_len-1 for
+            # the LSTM — using it here would misalign every label.)
             log.info("Training XGBoost split %d…", i + 1)
             xgb_history = self.xgb.train(
                 features_2d[tr_s:tr_e],
-                y_seq[tr_s:tr_e] if tr_e <= len(y_seq) else labels[tr_s:tr_e],
+                labels[tr_s:tr_e],
                 features_2d[val_s:val_e] if val_e <= len(features_2d) else None,
-                y_seq[val_s:val_e] if val_e <= len(y_seq) else None,
+                labels[val_s:val_e] if val_e <= len(labels) else None,
             )
 
             # XGBoost doesn't return accuracy directly from history — estimate
@@ -251,6 +269,15 @@ class Trainer:
         xgb_path = str(self.models_dir / "xgb_final.joblib")
         self.lstm.save(lstm_path)
         self.xgb.save(xgb_path)
+
+        # Persist the feature pipeline so inference reproduces the exact
+        # training feature space (same columns, same PCA axes).
+        if feature_pipeline is not None:
+            from crypto_agent.features import save_pipeline
+            save_pipeline(
+                feature_pipeline,
+                str(self.models_dir / "feature_pipeline.joblib"),
+            )
 
         log.info("Training complete. Models saved to %s", self.models_dir)
 

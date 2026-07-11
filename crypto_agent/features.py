@@ -16,7 +16,10 @@ Flow:
 from __future__ import annotations
 
 import logging
+from pathlib import Path
+from typing import Any
 
+import joblib
 import numpy as np
 import pandas as pd
 from sklearn.decomposition import PCA
@@ -136,6 +139,7 @@ def compute_interval_features(
     highs = np.array([c.high for c in candles], dtype=np.float64)
     lows = np.array([c.low for c in candles], dtype=np.float64)
     volumes = np.array([c.volume for c in candles], dtype=np.float64)
+    opens = np.array([c.open for c in candles], dtype=np.float64)
     times = pd.DatetimeIndex([c.close_time for c in candles])
 
     # Lazy-import each series function — we reference them by name
@@ -199,7 +203,7 @@ def compute_interval_features(
     don_u, don_l = donchian_channels_series(highs, lows, 20)
     data["donchian_upper"] = don_u
     data["donchian_lower"] = don_l
-    data["cvd"] = cvd_series(closes, volumes)
+    data["cvd"] = cvd_series(closes, volumes, opens)
 
     # Fractionally differenced close (stationary with memory preserved)
     # Use a default fdiff_order of 0.5 unless overridden elsewhere.
@@ -307,7 +311,9 @@ def compute_features(
     n_pca_components: int | None = 60,
     fitted_scaler: StandardScaler | None = None,
     fitted_pca: PCA | None = None,
-) -> pd.DataFrame:
+    fitted_columns: list[str] | None = None,
+    return_pipeline: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, dict[str, Any]]:
     """Compute multi-timeframe feature matrix.
 
     Args:
@@ -318,9 +324,15 @@ def compute_features(
         n_pca_components: If set, reduce dimensionality via PCA.
         fitted_scaler: Pre-fitted StandardScaler (inference mode).
         fitted_pca: Pre-fitted PCA (inference mode).
+        fitted_columns: Pre-PCA column names from training (inference mode).
+            Features are reindexed to this exact column set so the PCA
+            transform sees the same feature space it was fitted on.
+        return_pipeline: If True, also return the fitted pipeline dict
+            ({"pca", "columns", "n_features"}) for persistence.
 
     Returns:
-        DataFrame with features aligned to base interval.
+        DataFrame with features aligned to base interval, or
+        ``(DataFrame, pipeline_dict)`` when ``return_pipeline`` is True.
     """
     if not candles_by_interval:
         raise ValueError("no candle data provided")
@@ -329,7 +341,9 @@ def compute_features(
 
     interval_dfs: list[pd.DataFrame] = []
     for interval in SORTED_INTERVALS:
-        candles = candles_by_interval.get(interval)
+        if interval not in candles_by_interval:
+            continue  # not requested — nothing to warn about
+        candles = candles_by_interval[interval]
         if not candles or len(candles) < 30:
             log.warning("Skipping interval %s: insufficient candles (%s)", interval, len(candles or []))
             continue
@@ -382,23 +396,78 @@ def compute_features(
         # Drop rows that have NaN from lagging
         combined = combined.dropna()
 
+    # Align columns to the training-time feature space (inference mode).
+    # Missing columns (e.g. an interval failed to fetch) are zero-filled;
+    # extra columns are dropped. Without this, PCA.transform would either
+    # crash or silently operate on a different feature ordering.
+    if fitted_columns is not None:
+        combined = combined.reindex(columns=fitted_columns, fill_value=0.0)
+
+    pre_pca_columns = list(combined.columns)
+    used_pca: PCA | None = fitted_pca
+
     # PCA dimensionality reduction
-    if n_pca_components and n_pca_components < combined.shape[1]:
-        if fitted_pca:
-            components = fitted_pca.transform(combined)
-        else:
-            pca = PCA(n_components=n_pca_components, random_state=42)
-            components = pca.fit_transform(combined)
-            log.info(
-                "PCA explained variance ratio: %.3f",
-                pca.explained_variance_ratio_.sum(),
-            )
-        col_names = [f"pc_{i+1}" for i in range(n_pca_components)]
+    if fitted_pca is not None:
+        components = fitted_pca.transform(combined)
+        n_out = components.shape[1]
         combined = pd.DataFrame(
-            components, index=combined.index, columns=col_names,
+            components, index=combined.index,
+            columns=[f"pc_{i+1}" for i in range(n_out)],
+        )
+    elif n_pca_components and n_pca_components < combined.shape[1]:
+        pca = PCA(n_components=n_pca_components, random_state=42)
+        components = pca.fit_transform(combined)
+        log.info(
+            "PCA explained variance ratio: %.3f",
+            pca.explained_variance_ratio_.sum(),
+        )
+        used_pca = pca
+        combined = pd.DataFrame(
+            components, index=combined.index,
+            columns=[f"pc_{i+1}" for i in range(n_pca_components)],
         )
 
+    if return_pipeline:
+        pipeline = {
+            "pca": used_pca,
+            "columns": pre_pca_columns,
+            "n_features": combined.shape[1],
+        }
+        return combined, pipeline
+
     return combined
+
+
+# ---------------------------------------------------------------------------
+# Feature pipeline persistence (train/inference consistency)
+# ---------------------------------------------------------------------------
+
+DEFAULT_PIPELINE_PATH = "config/models/feature_pipeline.joblib"
+
+
+def save_pipeline(pipeline: dict[str, Any], path: str = DEFAULT_PIPELINE_PATH) -> str:
+    """Persist the fitted feature pipeline (PCA + column list) to disk."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(pipeline, str(p))
+    log.info("Feature pipeline saved to %s", p)
+    return str(p)
+
+
+def load_pipeline(path: str = DEFAULT_PIPELINE_PATH) -> dict[str, Any] | None:
+    """Load the fitted feature pipeline, or None if not present/corrupt."""
+    p = Path(path)
+    if not p.exists():
+        return None
+    try:
+        pipeline = joblib.load(str(p))
+        if not isinstance(pipeline, dict) or "columns" not in pipeline:
+            log.warning("Feature pipeline at %s has unexpected format", p)
+            return None
+        return pipeline
+    except Exception as exc:
+        log.warning("Failed to load feature pipeline %s: %s", p, exc)
+        return None
 
 
 # ---------------------------------------------------------------------------
