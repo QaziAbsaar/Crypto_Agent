@@ -49,6 +49,7 @@ class IndicatorConfig(BaseSettings):
     keltner_period: int = 20
     keltner_multiplier: float = 1.5
     donchian_period: int = 20
+    fdiff_order: float = 0.5  # fractional differencing order (0 < d < 1)
 
     model_config = SettingsConfigDict(extra="ignore")
 
@@ -78,6 +79,14 @@ class ModelConfig(BaseSettings):
 
     n_features: int = 60
     pca_components: int = 60
+
+    # Corrective AI / Meta-labeling
+    meta_label_enabled: bool = False  # gate trades via Probability of Profit
+    meta_label_threshold: float = 0.55  # min PoP to let trade through
+    meta_label_path: str = "config/models/metaclassifier.joblib"
+    meta_label_n_estimators: int = 200
+    meta_label_max_depth: int = 4
+    meta_label_learning_rate: float = 0.05
 
     model_config = SettingsConfigDict(extra="ignore")
 
@@ -124,7 +133,9 @@ class BacktestConfig(BaseSettings):
     end_date: str = "2025-01-01"
     initial_capital: float = 10_000.0
     commission_pct: float = 0.001
-    slippage_pct: float = 0.0005
+    slippage_pct: float = 0.0005  # base half-spread (bid-ask proxy)
+    enable_slippage_model: bool = True  # walk-the-book market impact
+    proxy_spread_pct: float = 0.0005  # estimated bid-ask spread fraction
 
     model_config = SettingsConfigDict(extra="ignore")
 
