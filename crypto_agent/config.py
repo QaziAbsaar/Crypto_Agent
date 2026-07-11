@@ -148,8 +148,9 @@ class Config(BaseSettings):
     """
 
     symbol: str = "BTCUSDT"
+    # Binance-supported kline intervals only ("10m" does not exist upstream)
     intervals: list[str] = [
-        "1m", "3m", "5m", "10m", "15m", "30m", "1h", "4h", "1d",
+        "1m", "3m", "5m", "15m", "30m", "1h", "4h", "1d",
     ]
     base_interval: str = "1m"
     max_candles_per_interval: int = 500
