@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 
 from crypto_agent.market_data import Candle
 
@@ -78,35 +79,46 @@ def _ema(values: np.ndarray, period: int) -> np.ndarray:
 
 
 def _sma(values: np.ndarray, period: int) -> np.ndarray:
-    """Simple Moving Average — full series."""
+    """Simple Moving Average — full series, vectorized."""
     if len(values) < period:
-        return np.full_like(values, np.nan)
-    result = np.empty_like(values)
-    result[: period - 1] = np.nan
-    for i in range(period - 1, len(values)):
-        result[i] = np.mean(values[i - period + 1 : i + 1])
+        return np.full(len(values), np.nan, dtype=np.float64)
+    result = np.full(len(values), np.nan, dtype=np.float64)
+    result[period - 1:] = sliding_window_view(values, period).mean(axis=1)
+    return result
+
+
+def _rolling_std(values: np.ndarray, period: int) -> np.ndarray:
+    """Rolling population std (ddof=0) — full series, vectorized."""
+    if len(values) < period:
+        return np.full(len(values), np.nan, dtype=np.float64)
+    result = np.full(len(values), np.nan, dtype=np.float64)
+    result[period - 1:] = sliding_window_view(values, period).std(axis=1)
     return result
 
 
 def _max_high(highs: np.ndarray, period: int) -> np.ndarray:
-    """Rolling maximum — full series."""
+    """Rolling maximum — full series, vectorized."""
     if len(highs) < period:
-        return np.full_like(highs, np.nan)
-    result = np.empty_like(highs)
-    result[: period - 1] = np.nan
-    for i in range(period - 1, len(highs)):
-        result[i] = np.max(highs[i - period + 1 : i + 1])
+        return np.full(len(highs), np.nan, dtype=np.float64)
+    result = np.full(len(highs), np.nan, dtype=np.float64)
+    result[period - 1:] = sliding_window_view(highs, period).max(axis=1)
     return result
 
 
 def _min_low(lows: np.ndarray, period: int) -> np.ndarray:
-    """Rolling minimum — full series."""
+    """Rolling minimum — full series, vectorized."""
     if len(lows) < period:
-        return np.full_like(lows, np.nan)
-    result = np.empty_like(lows)
-    result[: period - 1] = np.nan
-    for i in range(period - 1, len(lows)):
-        result[i] = np.min(lows[i - period + 1 : i + 1])
+        return np.full(len(lows), np.nan, dtype=np.float64)
+    result = np.full(len(lows), np.nan, dtype=np.float64)
+    result[period - 1:] = sliding_window_view(lows, period).min(axis=1)
+    return result
+
+
+def _rolling_sum(values: np.ndarray, period: int) -> np.ndarray:
+    """Rolling sum via cumsum — O(n). Index i sums values[i-period+1 : i+1]."""
+    csum = np.concatenate(([0.0], np.cumsum(values, dtype=np.float64)))
+    result = np.full(len(values), np.nan, dtype=np.float64)
+    result[period - 1:] = csum[period:] - csum[:-period]
     return result
 
 
@@ -166,9 +178,7 @@ def bollinger_bands_series(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Returns (middle, upper, lower) series."""
     middle = _sma(closes, period)
-    std = np.full_like(closes, np.nan)
-    for i in range(period - 1, len(closes)):
-        std[i] = np.std(closes[i - period + 1 : i + 1], ddof=0)
+    std = _rolling_std(closes, period)
     upper = middle + deviations * std
     lower = middle - deviations * std
     return middle, upper, lower
@@ -176,59 +186,41 @@ def bollinger_bands_series(
 
 def atr_series(candles: list[Candle], period: int = 14) -> np.ndarray:
     """ATR series."""
-    n = len(candles)
-    result = np.full(n, np.nan)
-    if n < period + 1:
-        return result
-
-    true_ranges = np.empty(n)
-    true_ranges[0] = candles[0].high - candles[0].low
-    for i in range(1, n):
-        prev = candles[i - 1]
-        cur = candles[i]
-        true_ranges[i] = max(
-            cur.high - cur.low,
-            abs(cur.high - prev.close),
-            abs(cur.low - prev.close),
-        )
-
-    result[period - 1] = np.mean(true_ranges[:period])
-    for i in range(period, n):
-        result[i] = (result[i - 1] * (period - 1) + true_ranges[i]) / period
-    return result
+    highs = np.array([c.high for c in candles], dtype=np.float64)
+    lows = np.array([c.low for c in candles], dtype=np.float64)
+    closes = np.array([c.close for c in candles], dtype=np.float64)
+    return _atr_from_arrays(highs, lows, closes, period)
 
 
 def obv_series(closes: np.ndarray, volumes: np.ndarray) -> np.ndarray:
-    """On-Balance Volume series — cumulative."""
+    """On-Balance Volume series — cumulative, vectorized."""
     n = len(closes)
     if n < 2:
         return np.full(n, np.nan)
-    obv = np.empty(n)
-    obv[0] = volumes[0]
-    for i in range(1, n):
-        if closes[i] > closes[i - 1]:
-            obv[i] = obv[i - 1] + volumes[i]
-        elif closes[i] < closes[i - 1]:
-            obv[i] = obv[i - 1] - volumes[i]
-        else:
-            obv[i] = obv[i - 1]
-    return obv
+    signs = np.sign(np.diff(closes))
+    return np.concatenate(
+        ([volumes[0]], volumes[0] + np.cumsum(signs * volumes[1:]))
+    )
 
 
 def stochastic_rsi_series(closes: np.ndarray, period: int = 14) -> np.ndarray:
-    """Stochastic RSI in [0, 100]."""
+    """Stochastic RSI in [0, 100] — vectorized."""
     rsi = rsi_series(closes, period)
     stoch = np.full_like(rsi, np.nan)
-    if len(rsi) < period * 2:
+    n = len(rsi)
+    if n < period * 2:
         return stoch
-    for i in range(period * 2 - 1, len(rsi)):
-        window = rsi[i - period + 1 : i + 1]
-        min_rsi = np.min(window)
-        max_rsi = np.max(window)
-        if max_rsi > min_rsi:
-            stoch[i] = (rsi[i] - min_rsi) / (max_rsi - min_rsi) * 100
-        else:
-            stoch[i] = 50.0
+
+    windows = sliding_window_view(rsi, period)  # row j covers rsi[j : j+period]
+    idx = np.arange(period * 2 - 1, n)
+    rows = idx - period + 1
+    mins = windows[rows].min(axis=1)
+    maxs = windows[rows].max(axis=1)
+    spread = maxs - mins
+    with np.errstate(invalid="ignore", divide="ignore"):
+        stoch[idx] = np.where(
+            spread > 0, (rsi[idx] - mins) / spread * 100, 50.0
+        )
     return stoch
 
 
@@ -268,12 +260,11 @@ def fibonacci_levels(
     if n < lookback:
         return fib_series
 
-    for i in range(lookback - 1, n):
-        window_high = np.max(highs[i - lookback + 1 : i + 1])
-        window_low = np.min(lows[i - lookback + 1 : i + 1])
-        diff = window_high - window_low
-        for lvl in levels:
-            fib_series[lvl][i] = window_high - diff * lvl
+    window_high = sliding_window_view(highs, lookback).max(axis=1)
+    window_low = sliding_window_view(lows, lookback).min(axis=1)
+    diff = window_high - window_low
+    for lvl in levels:
+        fib_series[lvl][lookback - 1:] = window_high - diff * lvl
 
     return fib_series
 
@@ -285,22 +276,16 @@ def vwap_series(
     volumes: np.ndarray,
     period: int = 20,
 ) -> np.ndarray:
-    """Volume Weighted Average Price — rolling."""
-    typical = (highs + lows + closes) / 3.0
-    cum_pv = np.cumsum(typical * volumes)
-    cum_v = np.cumsum(volumes)
-    vwap = cum_pv / cum_v  # full cumulative VWAP
-
-    # Rolling VWAP over period
+    """Volume Weighted Average Price — rolling, vectorized."""
     n = len(closes)
-    rolling_vwap = np.full(n, np.nan)
     if n < period:
-        return rolling_vwap
-    for i in range(period - 1, n):
-        pv_sum = np.sum(typical[i - period + 1 : i + 1] * volumes[i - period + 1 : i + 1])
-        v_sum = np.sum(volumes[i - period + 1 : i + 1])
-        rolling_vwap[i] = pv_sum / v_sum if v_sum > 0 else np.nan
-    return rolling_vwap
+        return np.full(n, np.nan)
+
+    typical = (highs + lows + closes) / 3.0
+    pv_sum = _rolling_sum(typical * volumes, period)
+    v_sum = _rolling_sum(volumes, period)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(v_sum > 0, pv_sum / v_sum, np.nan)
 
 
 def mfi_series(
@@ -310,7 +295,7 @@ def mfi_series(
     volumes: np.ndarray,
     period: int = 14,
 ) -> np.ndarray:
-    """Money Flow Index (volume-weighted RSI-like)."""
+    """Money Flow Index (volume-weighted RSI-like) — vectorized."""
     n = len(closes)
     mfi = np.full(n, np.nan)
     if n < period + 1:
@@ -319,30 +304,23 @@ def mfi_series(
     typical = (highs + lows + closes) / 3.0
     money_flow = typical * volumes
 
-    positive_flow = np.empty(n)
-    negative_flow = np.empty(n)
-    positive_flow[0] = 0.0
-    negative_flow[0] = 0.0
+    typ_diff = np.diff(typical)
+    positive_flow = np.zeros(n)
+    negative_flow = np.zeros(n)
+    positive_flow[1:] = np.where(typ_diff > 0, money_flow[1:], 0.0)
+    negative_flow[1:] = np.where(typ_diff < 0, money_flow[1:], 0.0)
 
-    for i in range(1, n):
-        if typical[i] > typical[i - 1]:
-            positive_flow[i] = money_flow[i]
-            negative_flow[i] = 0.0
-        elif typical[i] < typical[i - 1]:
-            positive_flow[i] = 0.0
-            negative_flow[i] = money_flow[i]
-        else:
-            positive_flow[i] = 0.0
-            negative_flow[i] = 0.0
+    pos_sum = _rolling_sum(positive_flow, period)
+    neg_sum = _rolling_sum(negative_flow, period)
 
-    for i in range(period, n):
-        pos_sum = np.sum(positive_flow[i - period + 1 : i + 1])
-        neg_sum = np.sum(negative_flow[i - period + 1 : i + 1])
-        if neg_sum > 0:
-            mfr = pos_sum / neg_sum
-            mfi[i] = 100.0 - (100.0 / (1.0 + mfr))
-        else:
-            mfi[i] = 100.0 if pos_sum > 0 else 50.0
+    idx = np.arange(period, n)
+    ps, ns = pos_sum[idx], neg_sum[idx]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mfi[idx] = np.where(
+            ns > 0,
+            100.0 - (100.0 / (1.0 + ps / np.where(ns > 0, ns, 1.0))),
+            np.where(ps > 0, 100.0, 50.0),
+        )
     return mfi
 
 
@@ -366,24 +344,26 @@ def cmf_series(
     volumes: np.ndarray,
     period: int = 20,
 ) -> np.ndarray:
-    """Chaikin Money Flow."""
+    """Chaikin Money Flow — vectorized."""
     n = len(closes)
-    cmf = np.full(n, np.nan)
     if n < period:
-        return cmf
+        return np.full(n, np.nan)
 
     # Money Flow Multiplier
-    mfm = np.where(
-        highs != lows,
-        ((closes - lows) - (highs - closes)) / (highs - lows),
-        0.0,
-    )
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mfm = np.where(
+            highs != lows,
+            ((closes - lows) - (highs - closes)) / (highs - lows),
+            0.0,
+        )
     mfv = mfm * volumes
 
-    for i in range(period - 1, n):
-        sum_mfv = np.sum(mfv[i - period + 1 : i + 1])
-        sum_v = np.sum(volumes[i - period + 1 : i + 1])
-        cmf[i] = sum_mfv / sum_v if sum_v > 0 else 0.0
+    sum_mfv = _rolling_sum(mfv, period)
+    sum_v = _rolling_sum(volumes, period)
+    cmf = np.full(n, np.nan)
+    valid = np.arange(period - 1, n)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cmf[valid] = np.where(sum_v[valid] > 0, sum_mfv[valid] / sum_v[valid], 0.0)
     return cmf
 
 
@@ -475,14 +455,16 @@ def _atr_from_arrays(
     if n < period + 1:
         return atr
 
+    # True range — vectorized
     tr = np.empty(n)
     tr[0] = highs[0] - lows[0]
-    for i in range(1, n):
-        tr[i] = max(
-            highs[i] - lows[i],
-            abs(highs[i] - closes[i - 1]),
-            abs(lows[i] - closes[i - 1]),
-        )
+    tr[1:] = np.maximum.reduce([
+        highs[1:] - lows[1:],
+        np.abs(highs[1:] - closes[:-1]),
+        np.abs(lows[1:] - closes[:-1]),
+    ])
+
+    # Wilder smoothing (recursive — stays a loop)
     atr[period - 1] = np.mean(tr[:period])
     for i in range(period, n):
         atr[i] = (atr[i - 1] * (period - 1) + tr[i]) / period
@@ -492,17 +474,27 @@ def _atr_from_arrays(
 def cvd_series(
     closes: np.ndarray,
     volumes: np.ndarray,
+    opens: np.ndarray | None = None,
 ) -> np.ndarray:
     """Cumulative Volume Delta — approximated from klines.
 
     CVD = cumsum(volume * sign(close - open)).
     Positive delta = buying pressure, negative = selling pressure.
+
+    When ``opens`` is unavailable, falls back to close-to-close direction
+    (equivalent to OBV increments).
     """
-    if len(closes) < 2:
-        return np.full_like(closes, np.nan)
-    # We estimate delta as volume * (close - open) / (high - low)
-    # This is a rough approximation of aggressive buying/selling
-    return obv_series(closes, volumes)
+    n = len(closes)
+    if n < 2:
+        return np.full(n, np.nan)
+
+    if opens is not None:
+        delta = volumes * np.sign(closes - opens)
+    else:
+        delta = np.empty(n)
+        delta[0] = 0.0
+        delta[1:] = volumes[1:] * np.sign(np.diff(closes))
+    return np.cumsum(delta)
 
 
 # ---------------------------------------------------------------------------
@@ -524,6 +516,7 @@ def calculate_indicators(candles: list[Candle]) -> IndicatorSnapshot:
     highs = np.array([c.high for c in candles])
     lows = np.array([c.low for c in candles])
     volumes = np.array([c.volume for c in candles])
+    opens = np.array([c.open for c in candles])
 
     # --- Existing indicators ---
     rsi = rsi_series(closes, 14)
@@ -545,7 +538,7 @@ def calculate_indicators(candles: list[Candle]) -> IndicatorSnapshot:
     ps = psar_series(highs, lows, 0.02, 0.2)
     kelt_u, kelt_l = keltner_channels_series(closes, highs, lows, 20, 1.5)
     don_u, don_l = donchian_channels_series(highs, lows, 20)
-    cvd = cvd_series(closes, volumes)
+    cvd = cvd_series(closes, volumes, opens)
 
     return IndicatorSnapshot(
         # existing
