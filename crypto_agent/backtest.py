@@ -77,6 +77,62 @@ class BacktestResult:
 # ---------------------------------------------------------------------------
 
 
+class SlippageModel:
+    """Walk-the-book market impact + bid-ask spread model.
+
+    Approximates realistic fill prices without requiring order book data.
+    Two components:
+      1. **Spread cost**: Half the bid-ask spread (always paid).
+      2. **Market impact**: Square-root impact model — larger orders move
+         price more.
+
+    ``estimate_fill_price`` returns the expected fill price for a
+    buy or sell order of a given size, expressed as a fraction of
+    total capital.
+    """
+
+    def __init__(self, config: BacktestConfig):
+        self.config = config
+
+    def estimate_fill_price(
+        self,
+        price: float,
+        side: Literal["buy", "sell"],
+        order_size_frac: float,
+        volume_proxy: float = 1.0,
+    ) -> float:
+        """Estimate the actual fill price after spread + market impact.
+
+        Args:
+            price: Mid-market price at order time.
+            side: ``"buy"`` or ``"sell"``.
+            order_size_frac: Order size as fraction of total capital (0-1).
+            volume_proxy: Typical bar volume (e.g. candle volume) for
+                          impact scaling.
+
+        Returns:
+            Expected fill price (higher for buys, lower for sells).
+        """
+        if not self.config.enable_slippage_model:
+            return price
+
+        # 1. Bid-ask spread cost (half-spread crossing)
+        spread_cost = price * self.config.proxy_spread_pct * 0.5
+
+        # 2. Market impact — square-root model
+        #    impact ∝ sqrt(participation_rate)  (Kyle-style lambda)
+        participation = max(order_size_frac / max(volume_proxy, 0.0001), 0.0)
+        impact_pct = min(np.sqrt(participation) * 0.005, 0.02)  # cap at 2%
+        impact_cost = price * impact_pct
+
+        total_cost = spread_cost + impact_cost
+
+        if side == "buy":
+            return price + total_cost
+        else:
+            return price - total_cost
+
+
 class Backtester:
     """Simulate trading over historical data.
 
@@ -90,12 +146,14 @@ class Backtester:
         self.config = config or BacktestConfig()
         self.sizer = KellyPositionSizer()
         self.var = ValueAtRisk()
+        self.slippage = SlippageModel(self.config)
 
     def run_from_signals(
         self,
         closes: np.ndarray,
         signals: np.ndarray,
         times: list[str] | None = None,
+        volumes: np.ndarray | None = None,
     ) -> BacktestResult:
         """Run backtest from pre-computed signal arrays.
 
@@ -147,7 +205,10 @@ class Backtester:
                     if sizing.fraction > 0.01:
                         in_position = True
                         position_side = "long"
-                        entry_price = current_price
+                        vol_proxy = float(volumes[i]) if volumes is not None and i < len(volumes) else 1.0
+                        entry_price = self.slippage.estimate_fill_price(
+                            current_price, "buy", sizing.fraction, vol_proxy,
+                        )
                         entry_time = times[i]
                         entry_bar = i
                         position_size = sizing.fraction
@@ -156,7 +217,10 @@ class Backtester:
                     if sizing.fraction > 0.01:
                         in_position = True
                         position_side = "short"
-                        entry_price = current_price
+                        vol_proxy = float(volumes[i]) if volumes is not None and i < len(volumes) else 1.0
+                        entry_price = self.slippage.estimate_fill_price(
+                            current_price, "sell", sizing.fraction, vol_proxy,
+                        )
                         entry_time = times[i]
                         entry_bar = i
                         position_size = sizing.fraction
@@ -187,10 +251,17 @@ class Backtester:
                     exit_reason = "max_hold"
 
                 if should_exit:
+                    vol_proxy = float(volumes[i]) if volumes is not None and i < len(volumes) else 1.0
+                    exit_fill = self.slippage.estimate_fill_price(
+                        current_price,
+                        "sell" if position_side == "long" else "buy",
+                        position_size,
+                        vol_proxy,
+                    )
                     if position_side == "long":
-                        pnl_pct = (current_price - entry_price) / entry_price
+                        pnl_pct = (exit_fill - entry_price) / entry_price
                     else:
-                        pnl_pct = (entry_price - current_price) / entry_price
+                        pnl_pct = (entry_price - exit_fill) / entry_price
 
                     # Apply fees
                     fee = self.config.commission_pct
@@ -243,10 +314,17 @@ class Backtester:
         # Close any open position at the end
         if in_position and position_side:
             final_price = float(closes[-1])
+            vol_proxy = float(volumes[-1]) if volumes is not None and len(volumes) > 0 else 1.0
+            exit_fill = self.slippage.estimate_fill_price(
+                final_price,
+                "sell" if position_side == "long" else "buy",
+                position_size,
+                vol_proxy,
+            )
             if position_side == "long":
-                pnl_pct = (final_price - entry_price) / entry_price
+                pnl_pct = (exit_fill - entry_price) / entry_price
             else:
-                pnl_pct = (entry_price - final_price) / entry_price
+                pnl_pct = (entry_price - exit_fill) / entry_price
             fee = self.config.commission_pct
             pnl_pct -= fee * 2
             pnl_abs = equity[-1] * position_size * pnl_pct
