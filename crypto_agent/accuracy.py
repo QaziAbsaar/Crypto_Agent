@@ -5,11 +5,12 @@ Persists to ``data/predictions_log.csv``.
 
 from __future__ import annotations
 
+import bisect
 import csv
 import logging
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -93,8 +94,9 @@ class AccuracyTracker:
         )
         self._records.append(record)
         self._trim()
-        if actual_action is not None:
-            self._save()
+        # Always persist — pending records must survive process restarts
+        # so their outcomes can be resolved on later runs.
+        self._save()
 
     def update_outcome(
         self,
@@ -122,6 +124,84 @@ class AccuracyTracker:
                 self._save()
                 return record
         return None
+
+    def resolve_pending(
+        self,
+        candles: list[Any],
+        horizon_minutes: int,
+        threshold: float = 0.005,
+        symbol: str | None = None,
+    ) -> int:
+        """Resolve pending predictions using real forward price moves.
+
+        For each pending record whose prediction horizon has elapsed:
+        entry price = close of the first candle closing at/after the
+        prediction timestamp; exit price = close of the first candle
+        closing at/after timestamp + horizon. The realized return is then
+        classified into BUY/SELL/HOLD with ``threshold``.
+
+        Args:
+            candles: Base-interval candles (objects with ``close_time``
+                and ``close``), oldest first.
+            horizon_minutes: Prediction horizon in minutes.
+            threshold: Return threshold for BUY/SELL classification.
+            symbol: If set, only resolve records for this symbol.
+
+        Returns:
+            Number of records resolved.
+        """
+        if not candles:
+            return 0
+
+        close_times = [c.close_time for c in candles]
+        now = datetime.now(timezone.utc)
+        # Entry/exit candles must be reasonably close to their targets
+        max_gap = timedelta(minutes=max(5, horizon_minutes // 4))
+        resolved = 0
+
+        for record in self._records:
+            if record.actual_action is not None:
+                continue
+            if symbol and record.symbol and record.symbol.upper() != symbol.upper():
+                continue
+            try:
+                ts = datetime.fromisoformat(record.timestamp)
+            except ValueError:
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+
+            target = ts + timedelta(minutes=horizon_minutes)
+            if now < target:
+                continue  # horizon not elapsed yet
+
+            i_entry = bisect.bisect_left(close_times, ts)
+            i_exit = bisect.bisect_left(close_times, target)
+            if i_entry >= len(candles) or i_exit >= len(candles):
+                continue  # candle history doesn't cover the exit yet
+            if close_times[i_entry] - ts > max_gap:
+                continue  # history no longer covers the entry point
+            if close_times[i_exit] - target > max_gap:
+                continue
+
+            entry_price = candles[i_entry].close
+            exit_price = candles[i_exit].close
+            if not entry_price:
+                continue
+
+            actual_return = (exit_price - entry_price) / entry_price
+            record.actual_return = round(actual_return, 6)
+            if actual_return >= threshold:
+                record.actual_action = "BUY"
+            elif actual_return <= -threshold:
+                record.actual_action = "SELL"
+            else:
+                record.actual_action = "HOLD"
+            resolved += 1
+
+        if resolved:
+            self._save()
+        return resolved
 
     def metrics(
         self,
