@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 
-from crypto_agent.accuracy import AccuracyTracker
+from crypto_agent.accuracy import AccuracyTracker, PredictionRecord
 from crypto_agent.config import Config, load_config
 from crypto_agent.features import compute_feature_snapshot, compute_features
 from crypto_agent.market_data import (
@@ -28,6 +28,7 @@ from crypto_agent.market_data import (
     fetch_all_intervals,
     fetch_binance_klines,
 )
+from crypto_agent.meta_label import MetaLabelModel
 from crypto_agent.models.predictor import EnsemblePredictor, Prediction
 from crypto_agent.news import NewsDigest, base_asset, fetch_news_digest
 from crypto_agent.risk import RegimeDetector, compute_risk_metrics
@@ -50,6 +51,7 @@ class Agent:
         # Sub-components (lazy-loaded)
         self._predictor: EnsemblePredictor | None = None
         self._accuracy: AccuracyTracker | None = None
+        self._meta_label: MetaLabelModel | None = None
         self._buffer: CandleBuffer | None = None
         self._stream: BinanceStream | None = None
 
@@ -72,6 +74,20 @@ class Agent:
         if self._accuracy is None:
             self._accuracy = AccuracyTracker()
         return self._accuracy
+
+    @property
+    def meta_label(self) -> MetaLabelModel:
+        if self._meta_label is None:
+            self._meta_label = MetaLabelModel(
+                enabled=self.config.model.meta_label_enabled,
+                threshold=self.config.model.meta_label_threshold,
+                model_path=self.config.model.meta_label_path,
+                n_estimators=self.config.model.meta_label_n_estimators,
+                max_depth=self.config.model.meta_label_max_depth,
+                learning_rate=self.config.model.meta_label_learning_rate,
+            )
+            self._meta_label.load()
+        return self._meta_label
 
     # ------------------------------------------------------------------
     # Snapshot analysis (synchronous, backward-compatible)
@@ -144,6 +160,34 @@ class Agent:
             trading_mode=self.config.trading_mode,
             current_price=latest.close,
         )
+
+        # Corrective AI: meta-label gate (downgrade low-PoP trades to HOLD)
+        meta_gated = False
+        if self.meta_label.enabled and prediction.action != "HOLD":
+            # Build feature vector from this prediction + risk regime
+            meta_record = PredictionRecord(
+                timestamp=datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                symbol=sym,
+                predicted_action=prediction.action,
+                confidence=prediction.confidence,
+                actual_return=None,
+                actual_action=None,
+                regime=risk.regime,
+                model_version="0.2.0",
+            )
+            meta_features = self.meta_label.extract_features(
+                meta_record,
+                self.accuracy.recent(20),
+            )
+            pop = self.meta_label.predict_pop(meta_features)
+            if self.meta_label.should_reject(prediction.action, pop):
+                log.info(
+                    "Meta-label gate: %s (PoP=%.2f) → HOLD",
+                    prediction.action, pop,
+                )
+                prediction.confidence = max(prediction.confidence * 0.5, 1 - pop)
+                prediction.action = "HOLD"
+                meta_gated = True
 
         # News
         news = self._get_news(sym)
