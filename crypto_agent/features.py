@@ -63,6 +63,59 @@ def _interval_minutes(interval: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Fractional differencing
+# ---------------------------------------------------------------------------
+
+
+def fractional_diff(
+    series: np.ndarray,
+    d: float = 0.3,
+    window: int = 60,
+) -> np.ndarray:
+    """Fractionally difference a series (fixed-length window).
+
+    Uses a fixed window of ``window`` weights from the binomial series,
+    truncated to the available data length.  This preserves the majority
+    of autocorrelation memory while achieving approximate stationarity.
+
+    The optimal ``d`` is asset-dependent.  A grid search in [0.1, 0.9]
+    per asset is recommended for production use.
+
+    Args:
+        series: Input price series.
+        d: Differencing order (0 < d < 1).  Default 0.3 retains more
+           memory (less stationary) than 0.5.
+        window: Number of weight terms to include.  Longer = more
+                accurate but more NaN prefix rows.  Default 60.
+
+    Returns:
+        Fractionally differenced series.  First ``min(window, n) - 1``
+        entries are NaN.
+
+    Reference:
+        Marco Lopez de Prado (2018) — *Advances in Financial Machine
+        Learning*, Algorithm 5.1 (fixed-length window fractional
+        differencing).
+    """
+    n = len(series)
+    if n < 2:
+        return np.full(n, np.nan)
+
+    wlen = min(window, n - 1)
+
+    w = np.empty(wlen)
+    w[0] = 1.0
+    for k in range(1, wlen):
+        w[k] = -w[k - 1] * (d - k + 1) / k
+
+    out = np.full(n, np.nan)
+    for t in range(wlen - 1, n):
+        out[t] = np.dot(w, series[t - wlen + 1 : t + 1])
+
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Feature computation per interval
 # ---------------------------------------------------------------------------
 
@@ -147,6 +200,10 @@ def compute_interval_features(
     data["donchian_upper"] = don_u
     data["donchian_lower"] = don_l
     data["cvd"] = cvd_series(closes, volumes)
+
+    # Fractionally differenced close (stationary with memory preserved)
+    # Use a default fdiff_order of 0.5 unless overridden elsewhere.
+    data["fdiff"] = fractional_diff(closes, d=0.5)
 
     df = pd.DataFrame(data, index=times)
 
